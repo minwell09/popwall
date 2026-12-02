@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=PopWall
+GenericName=Live GIF Wallpaper Manager
+Comment=Set animated GIFs as live desktop wallpapers on Pop!_OS (COSMIC & GNOME)
+Exec=popwall-gui
+Icon=preferences-desktop-wallpaper
+Terminal=false
+Categories=Utility;DesktopSettings;GTK;
+Keywords=wallpaper;gif;live;cosmic;popos;background;
+StartupNotify=true

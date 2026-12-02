@@ -1,0 +1,16 @@
+[package]
+name = "popwall-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line interface for PopWall live GIF wallpaper manager on Pop!_OS"
+
+[[bin]]
+name = "popwall"
+path = "src/main.rs"
+
+[dependencies]
+popwall-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true

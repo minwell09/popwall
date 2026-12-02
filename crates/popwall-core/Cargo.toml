@@ -1,0 +1,15 @@
+[package]
+name = "popwall-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core GIF decoding, configuration, library management, and IPC for PopWall"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+dirs.workspace = true
+thiserror.workspace = true
+image.workspace = true
