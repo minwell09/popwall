@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use popwall_core::autostart;
-use popwall_core::config::{Config, ScaleMode};
+use popwall_core::config::{Config, QualityPreset, ScaleMode};
 use popwall_core::ipc::{default_socket_path, send_command, DaemonCommand, DaemonResponse};
 use popwall_core::library::WallpaperLibrary;
 use popwall_core::session::SessionInfo;
@@ -37,6 +37,9 @@ enum Commands {
         /// Maximum FPS cap (0 = unlimited)
         #[arg(long)]
         fps: Option<u32>,
+        /// Resource / decode quality preset: eco (540p), balanced (720p), high (1080p)
+        #[arg(long)]
+        quality: Option<QualityPreset>,
     },
     /// Pause live wallpaper playback
     Pause,
@@ -154,8 +157,13 @@ fn print_response(resp: DaemonResponse) -> Result<()> {
             );
             let cache_mib = status.cache_bytes as f64 / (1024.0 * 1024.0);
             println!(
-                "Playback: mode={}, speed={:.2}x, max_fps={}, frames={}, cache={:.2} MiB",
-                status.scale_mode, status.speed, status.max_fps, status.frame_count, cache_mib
+                "Playback: mode={}, quality={}, speed={:.2}x, max_fps={}, frames={}, cache={:.2} MiB",
+                status.scale_mode,
+                status.quality,
+                status.speed,
+                status.max_fps,
+                status.frame_count,
+                cache_mib
             );
             println!("Outputs:  {}", status.outputs.join(", "));
             Ok(())
@@ -172,6 +180,7 @@ fn main() -> Result<()> {
             scale,
             speed,
             fps,
+            quality,
         } => {
             let lib = WallpaperLibrary::open_default()?;
             let path = lib.resolve(&target)?;
@@ -181,6 +190,7 @@ fn main() -> Result<()> {
                 scale_mode: scale,
                 speed,
                 max_fps: fps,
+                quality,
             })?;
             print_response(resp)?;
         }

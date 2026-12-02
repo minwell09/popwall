@@ -148,7 +148,9 @@ impl WaylandBackend {
             }
             let stride = (width * 4) as i32;
             let byte_len = (width as usize) * (height as usize) * 4;
-            let file = tempfile().context("failed to create wl_shm tempfile")?;
+            let file = tempfile::tempfile_in("/dev/shm")
+                .or_else(|_| tempfile())
+                .context("failed to create wl_shm tempfile")?;
             file.set_len(byte_len as u64)?;
             let mmap = unsafe { MmapMut::map_mut(&file)? };
             let pool = shm.create_pool(file.as_fd(), byte_len as i32, qh, ());

@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
 
-/// Default maximum LZ4 cache size in RAM for a single GIF (96 MiB).
+/// Default maximum LZ4 cache size in RAM for a single GIF (48 MiB).
 /// GIFs whose compressed frames exceed this budget automatically switch to
 /// 1-frame-at-a-time streaming mode (`GifStream`) so daemon RAM stays bounded.
-pub const DEFAULT_GIF_CACHE_BUDGET_BYTES: usize = 96 * 1024 * 1024;
+pub const DEFAULT_GIF_CACHE_BUDGET_BYTES: usize = 48 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum GifError {
@@ -221,6 +221,69 @@ pub fn render_gif_file_for_targets(
 
     Ok(GifLoadResult::Cached {
         frames_per_target,
+        frame_count,
+        cache_bytes: cache_bytes as u64,
+    })
+}
+
+/// Stream-decode a GIF at its native resolution (capped at `max_dims`, NEVER upscaling) into a
+/// single shared LZ4 frame list for GPU-scaled backends (X11 XRender).
+///
+/// Compared to pre-upscaling to 1080p/4K monitor dimensions, this cuts GIF RAM usage and
+/// per-frame LZ4 decompression + SHM upload bandwidth by 5x–20x.
+pub fn render_gif_file_native_capped(
+    path: &Path,
+    max_dims: (u32, u32),
+    bg_rgb: [u8; 3],
+    max_cache_bytes: usize,
+) -> Result<GifLoadResult, GifError> {
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+    let decoder = GifDecoder::new(reader)?;
+    let frames_iter = decoder.into_frames();
+
+    let mut frames: Vec<RenderedFrame> = Vec::new();
+    let mut frame_count: usize = 0;
+    let mut cache_bytes: usize = 0;
+    let mut bgrx_scratch: Vec<u8> = Vec::new();
+    let max_w = max_dims.0.max(2);
+    let max_h = max_dims.1.max(2);
+
+    for frame_res in frames_iter {
+        let frame = frame_res?;
+        let delay = frame_delay_duration(&frame);
+        let buffer = frame.into_buffer();
+        let src_w = buffer.width().max(1);
+        let src_h = buffer.height().max(1);
+
+        let (out_w, out_h) = if src_w <= max_w && src_h <= max_h {
+            rgba_to_bgrx_into(buffer.as_raw(), bg_rgb, &mut bgrx_scratch);
+            (src_w, src_h)
+        } else {
+            let scale = (max_w as f64 / src_w as f64).min(max_h as f64 / src_h as f64);
+            let nw = ((src_w as f64 * scale).round() as u32).max(1);
+            let nh = ((src_h as f64 * scale).round() as u32).max(1);
+            let resized = imageops::resize(&buffer, nw, nh, FilterType::Triangle);
+            rgba_to_bgrx_into(resized.as_raw(), bg_rgb, &mut bgrx_scratch);
+            (nw, nh)
+        };
+
+        let rendered = RenderedFrame::from_bgrx(out_w, out_h, &bgrx_scratch, delay);
+        cache_bytes += rendered.compressed_bytes();
+        frames.push(rendered);
+
+        frame_count += 1;
+        if max_cache_bytes > 0 && cache_bytes > max_cache_bytes {
+            return Ok(GifLoadResult::ExceedsBudget);
+        }
+    }
+
+    if frame_count == 0 {
+        return Err(GifError::EmptyAnimation);
+    }
+
+    Ok(GifLoadResult::Cached {
+        frames_per_target: vec![frames],
         frame_count,
         cache_bytes: cache_bytes as u64,
     })

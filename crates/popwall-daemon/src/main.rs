@@ -5,13 +5,15 @@ use backend::{create_backend, OutputInfo, WallpaperBackend};
 use clap::Parser;
 use popwall_core::config::Config;
 use popwall_core::gif_engine::{
-    effective_delay, render_gif_file_for_targets, rgba_to_bgrx_into, GifLoadResult, GifStream,
-    RenderedFrame, DEFAULT_GIF_CACHE_BUDGET_BYTES,
+    effective_delay, render_gif_file_for_targets, render_gif_file_native_capped, rgba_to_bgrx_into,
+    GifLoadResult, GifStream, RenderedFrame, DEFAULT_GIF_CACHE_BUDGET_BYTES,
 };
 use popwall_core::ipc::{default_socket_path, DaemonCommand, DaemonResponse, DaemonStatus};
 use popwall_core::library::{detect_media_kind, MediaKind};
 use popwall_core::session::is_on_battery;
-use popwall_core::video_engine::{compute_decode_dimensions, scale_bgrx_into, VideoStream};
+use popwall_core::video_engine::{
+    compute_decode_dimensions_capped, probe_video_dimensions, scale_bgrx_into, VideoStream,
+};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -64,9 +66,11 @@ enum ActiveMedia {
     GifCached {
         path: PathBuf,
         /// Per-unique-resolution lossless LZ4-compressed frames: `frames_per_res[res_idx][frame_idx]`.
+        /// When `hw_scaled` is true, holds a single native-capped frame list scaled on the GPU.
         frames_per_res: Vec<Vec<RenderedFrame>>,
         /// Maps each connected monitor index to its `frames_per_res` index.
         output_to_res: Vec<usize>,
+        hw_scaled: bool,
         frame_count: usize,
         cache_bytes: u64,
     },
@@ -147,13 +151,23 @@ fn load_gif(path: &Path, backend: &dyn WallpaperBackend, cfg: &Config) -> Result
     }
 
     let (unique_res, output_to_res) = deduplicate_outputs(&outputs);
-    let result = render_gif_file_for_targets(
-        path,
-        &unique_res,
-        cfg.scale_mode,
-        cfg.background_color,
-        DEFAULT_GIF_CACHE_BUDGET_BYTES,
-    )
+    let hw_scaled = backend.supports_hardware_scaling();
+    let result = if hw_scaled {
+        render_gif_file_native_capped(
+            path,
+            cfg.quality.max_decode_dims(),
+            cfg.background_color,
+            DEFAULT_GIF_CACHE_BUDGET_BYTES,
+        )
+    } else {
+        render_gif_file_for_targets(
+            path,
+            &unique_res,
+            cfg.scale_mode,
+            cfg.background_color,
+            DEFAULT_GIF_CACHE_BUDGET_BYTES,
+        )
+    }
     .with_context(|| format!("failed to decode GIF {}", path.display()))?;
 
     match result {
@@ -163,9 +177,13 @@ fn load_gif(path: &Path, backend: &dyn WallpaperBackend, cfg: &Config) -> Result
             cache_bytes,
         } => {
             info!(
-                "Loaded GIF ({} frames, {} unique resolution(s) for {} output(s)) into lossless LZ4 cache: {:.2} MiB",
+                "Loaded GIF ({} frames, {}, {} output(s)) into lossless LZ4 cache: {:.2} MiB",
                 frame_count,
-                unique_res.len(),
+                if hw_scaled {
+                    "native-capped GPU-scaled".to_string()
+                } else {
+                    format!("{} unique resolution(s)", unique_res.len())
+                },
                 outputs.len(),
                 cache_bytes as f64 / (1024.0 * 1024.0)
             );
@@ -173,6 +191,7 @@ fn load_gif(path: &Path, backend: &dyn WallpaperBackend, cfg: &Config) -> Result
                 path: path.to_path_buf(),
                 frames_per_res: frames_per_target,
                 output_to_res,
+                hw_scaled,
                 frame_count,
                 cache_bytes,
             })
@@ -209,7 +228,18 @@ fn load_video(path: &Path, backend: &dyn WallpaperBackend, cfg: &Config) -> Resu
     }
 
     let (unique_res, output_to_res) = deduplicate_outputs(&outputs);
-    let (decode_w, decode_h) = compute_decode_dimensions(&unique_res);
+    let hw_scale = backend.supports_hardware_scaling();
+    let source_dims = if hw_scale {
+        probe_video_dimensions(path)
+    } else {
+        None
+    };
+    let ((decode_w, decode_h), passthrough_aspect) = compute_decode_dimensions_capped(
+        &unique_res,
+        cfg.quality.max_decode_dims(),
+        source_dims,
+        hw_scale,
+    );
 
     let stream = VideoStream::spawn(
         path,
@@ -219,6 +249,7 @@ fn load_video(path: &Path, backend: &dyn WallpaperBackend, cfg: &Config) -> Resu
         cfg.background_color,
         cfg.speed,
         cfg.max_fps,
+        passthrough_aspect,
     )
     .with_context(|| format!("failed to start video stream for {}", path.display()))?;
 
@@ -275,21 +306,24 @@ fn spawn_ipc_server(
 
     let listener = UnixListener::bind(&socket_path)
         .with_context(|| format!("failed to bind IPC socket at {}", socket_path.display()))?;
-    listener.set_nonblocking(true)?;
 
     let (req_tx, req_rx) = mpsc::channel::<IpcRequest>();
 
     thread::spawn(move || {
+        // Blocking accept(): 0 idle CPU wakeups/sec (unblocked on shutdown via a self-connect).
         while running.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    if !running.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let req_tx = req_tx.clone();
                     handle_client(stream, req_tx);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(50));
-                }
                 Err(e) => {
+                    if !running.load(Ordering::Relaxed) {
+                        break;
+                    }
                     warn!("IPC accept error: {e}");
                     thread::sleep(Duration::from_millis(100));
                 }
@@ -362,15 +396,17 @@ fn main() -> Result<()> {
     );
 
     let running = Arc::new(AtomicBool::new(true));
+    let socket_path = default_socket_path();
     {
         let running = Arc::clone(&running);
+        let wake_socket = socket_path.clone();
         ctrlc::set_handler(move || {
             info!("Received termination signal, shutting down...");
             running.store(false, Ordering::SeqCst);
+            let _ = UnixStream::connect(&wake_socket);
         })?;
     }
 
-    let socket_path = default_socket_path();
     let ipc_rx = spawn_ipc_server(socket_path.clone(), Arc::clone(&running))?;
     info!("IPC socket listening at {}", socket_path.display());
 
@@ -395,16 +431,18 @@ fn main() -> Result<()> {
     // Reusable scratch buffers for zero-alloc LZ4 decompression, GIF scaling, or Video frame reads.
     let mut scratch_buf: Vec<u8> = Vec::new();
     let mut video_decode_buf: Vec<u8> = Vec::new();
+    let mut pending_ipc: Option<IpcRequest> = None;
 
     while running.load(Ordering::Relaxed) {
-        // 1. Handle IPC commands
-        while let Ok(req) = ipc_rx.try_recv() {
+        // 1. Handle IPC commands (including any request that woke us from recv_timeout)
+        while let Some(req) = pending_ipc.take().or_else(|| ipc_rx.try_recv().ok()) {
             let reply = match req.command {
                 DaemonCommand::SetWallpaper {
                     path,
                     scale_mode,
                     speed,
                     max_fps,
+                    quality,
                 } => {
                     if let Some(m) = scale_mode {
                         cfg.scale_mode = m;
@@ -414,6 +452,9 @@ fn main() -> Result<()> {
                     }
                     if let Some(fps) = max_fps {
                         cfg.max_fps = fps;
+                    }
+                    if let Some(q) = quality {
+                        cfg.quality = q;
                     }
                     cfg.sanitize();
 
@@ -504,6 +545,7 @@ fn main() -> Result<()> {
                             scale_mode: cfg.scale_mode,
                             speed: cfg.speed,
                             max_fps: cfg.max_fps,
+                            quality: cfg.quality,
                             frame_count: active.as_ref().map(|a| a.frame_count()).unwrap_or(0),
                             cache_bytes: active.as_ref().map(|a| a.cache_bytes()).unwrap_or(0),
                             outputs,
@@ -531,38 +573,70 @@ fn main() -> Result<()> {
             false
         };
 
+        // Immediately SIGSTOP/SIGCONT ffmpeg when paused or occluded so it uses 0.0% CPU.
+        let playback_halted = paused || battery_paused || occluded;
+        if let Some(ActiveMedia::Video { stream, .. }) = active.as_mut() {
+            stream.set_suspended(playback_halted);
+        }
+
         // 4. Present next frame when due
         let now = Instant::now();
-        if !paused && !battery_paused && !occluded && now >= next_frame_at {
+        if !playback_halted && now >= next_frame_at {
             match active.as_mut() {
                 Some(ActiveMedia::GifCached {
                     frames_per_res,
                     output_to_res,
+                    hw_scaled,
                     frame_count,
                     ..
                 }) if *frame_count > 0 => {
                     let mut delay = Duration::from_millis(100);
-                    for (res_idx, res_frames) in frames_per_res.iter().enumerate() {
-                        if let Some(frame) = res_frames.get(frame_idx % res_frames.len()) {
+                    if *hw_scaled {
+                        if let Some(frame) = frames_per_res
+                            .first()
+                            .and_then(|v| v.get(frame_idx % v.len()))
+                        {
                             delay = effective_delay(frame.delay, cfg.speed, cfg.max_fps);
                             match frame.decompress_into(&mut scratch_buf) {
                                 Ok(()) => {
-                                    for (out_idx, &mapped_res) in output_to_res.iter().enumerate() {
-                                        if mapped_res == res_idx {
-                                            if let Err(err) = backend.present_frame(
-                                                out_idx,
-                                                &scratch_buf,
-                                                frame.width,
-                                                frame.height,
-                                            ) {
-                                                warn!(
-                                                    "Failed to present GIF frame on output {out_idx}: {err:#}"
-                                                );
-                                            }
-                                        }
+                                    if let Err(err) = backend.present_frame_scaled_all(
+                                        &scratch_buf,
+                                        frame.width,
+                                        frame.height,
+                                        cfg.scale_mode,
+                                        cfg.background_color,
+                                    ) {
+                                        warn!("Failed to present GPU-scaled GIF frame: {err:#}");
                                     }
                                 }
                                 Err(err) => warn!("{err}"),
+                            }
+                        }
+                    } else {
+                        for (res_idx, res_frames) in frames_per_res.iter().enumerate() {
+                            if let Some(frame) = res_frames.get(frame_idx % res_frames.len()) {
+                                delay = effective_delay(frame.delay, cfg.speed, cfg.max_fps);
+                                match frame.decompress_into(&mut scratch_buf) {
+                                    Ok(()) => {
+                                        for (out_idx, &mapped_res) in
+                                            output_to_res.iter().enumerate()
+                                        {
+                                            if mapped_res == res_idx {
+                                                if let Err(err) = backend.present_frame(
+                                                    out_idx,
+                                                    &scratch_buf,
+                                                    frame.width,
+                                                    frame.height,
+                                                ) {
+                                                    warn!(
+                                                        "Failed to present GIF frame on output {out_idx}: {err:#}"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(err) => warn!("{err}"),
+                                }
                             }
                         }
                     }
@@ -578,25 +652,20 @@ fn main() -> Result<()> {
                     Ok(rgba_frame) => {
                         let delay = effective_delay(rgba_frame.delay, cfg.speed, cfg.max_fps);
                         if backend.supports_hardware_scaling() {
-                            // Fast path: convert native GIF frame to BGRX once and let the GPU scale it.
+                            // Fast path: convert native GIF frame to BGRX once, upload once, and scale on GPU.
                             rgba_to_bgrx_into(
                                 &rgba_frame.rgba,
                                 cfg.background_color,
                                 &mut scratch_buf,
                             );
-                            for out_idx in 0..output_to_res.len() {
-                                if let Err(err) = backend.present_frame_scaled(
-                                    out_idx,
-                                    &scratch_buf,
-                                    rgba_frame.width,
-                                    rgba_frame.height,
-                                    cfg.scale_mode,
-                                    cfg.background_color,
-                                ) {
-                                    warn!(
-                                        "Failed to present streamed GIF frame on output {out_idx}: {err:#}"
-                                    );
-                                }
+                            if let Err(err) = backend.present_frame_scaled_all(
+                                &scratch_buf,
+                                rgba_frame.width,
+                                rgba_frame.height,
+                                cfg.scale_mode,
+                                cfg.background_color,
+                            ) {
+                                warn!("Failed to present streamed GIF frame: {err:#}");
                             }
                         } else {
                             for (res_idx, &(w, h)) in unique_res.iter().enumerate() {
@@ -632,20 +701,15 @@ fn main() -> Result<()> {
                     match stream.read_next_frame(&mut video_decode_buf) {
                         Ok(()) => {
                             if backend.supports_hardware_scaling() {
-                                // Fast path: upload 1080p-capped video frame via MIT-SHM and scale on GPU.
-                                for out_idx in 0..output_to_res.len() {
-                                    if let Err(err) = backend.present_frame_scaled(
-                                        out_idx,
-                                        &video_decode_buf,
-                                        stream.width,
-                                        stream.height,
-                                        cfg.scale_mode,
-                                        cfg.background_color,
-                                    ) {
-                                        warn!(
-                                            "Failed to present video frame on output {out_idx}: {err:#}"
-                                        );
-                                    }
+                                // Fast path: upload video frame via MIT-SHM ONCE and scale on GPU for all visible monitors.
+                                if let Err(err) = backend.present_frame_scaled_all(
+                                    &video_decode_buf,
+                                    stream.width,
+                                    stream.height,
+                                    cfg.scale_mode,
+                                    cfg.background_color,
+                                ) {
+                                    warn!("Failed to present video frame: {err:#}");
                                 }
                             } else {
                                 for (res_idx, &(w, h)) in unique_res.iter().enumerate() {
@@ -698,20 +762,23 @@ fn main() -> Result<()> {
             }
         }
 
-        // Sleep briefly to keep CPU usage ultra-low while staying responsive to IPC.
-        let sleep_dur = if active.is_some() && !paused && !battery_paused && !occluded {
+        // Sleep on the IPC channel so commands wake us in <1ms while idle/occluded wakeups stay at 2/sec.
+        let sleep_dur = if active.is_some() && !playback_halted {
             next_frame_at
                 .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(50))
+                .min(Duration::from_millis(100))
         } else {
-            Duration::from_millis(120)
+            Duration::from_millis(500)
         };
         if !sleep_dur.is_zero() {
-            thread::sleep(sleep_dur);
+            if let Ok(req) = ipc_rx.recv_timeout(sleep_dur) {
+                pending_ipc = Some(req);
+            }
         }
     }
 
     drop(active);
+    let _ = UnixStream::connect(&socket_path);
     let _ = fs::remove_file(&socket_path);
     info!("PopWall daemon exited cleanly.");
     Ok(())

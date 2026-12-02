@@ -28,6 +28,40 @@ pub fn ffmpeg_available() -> bool {
         .unwrap_or(false)
 }
 
+/// Probe a video's native `(width, height)` via `ffprobe` (~5ms) so we never waste CPU
+/// upscaling small videos in software when the backend supports GPU scaling.
+pub fn probe_video_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0:s=x",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text.lines().next()?.trim();
+    let (w_str, h_str) = line.split_once('x')?;
+    let w: u32 = w_str.trim().parse().ok()?;
+    let h: u32 = h_str.trim().parse().ok()?;
+    if w >= 2 && h >= 2 {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
 /// Build the ffmpeg `-vf` filtergraph matching PopWall's `ScaleMode`, `speed`, and `fps`.
 pub fn build_video_filter(
     target_w: u32,
@@ -37,18 +71,37 @@ pub fn build_video_filter(
     speed: f32,
     fps: u32,
 ) -> String {
+    build_video_filter_with_options(target_w, target_h, scale_mode, bg_rgb, speed, fps, false)
+}
+
+/// Build the ffmpeg `-vf` filtergraph. When `passthrough_aspect` is true (GPU scaling enabled
+/// and target dimensions already match source aspect ratio), skips software crop/pad so XRender
+/// performs Fill/Fit/Stretch/Center on the GPU.
+pub fn build_video_filter_with_options(
+    target_w: u32,
+    target_h: u32,
+    scale_mode: ScaleMode,
+    bg_rgb: [u8; 3],
+    speed: f32,
+    fps: u32,
+    passthrough_aspect: bool,
+) -> String {
     let hex_bg = format!("0x{:02X}{:02X}{:02X}", bg_rgb[0], bg_rgb[1], bg_rgb[2]);
-    let scale_filter = match scale_mode {
-        ScaleMode::Fill => format!(
-            "scale={target_w}:{target_h}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop={target_w}:{target_h}"
-        ),
-        ScaleMode::Fit => format!(
-            "scale={target_w}:{target_h}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color={hex_bg}"
-        ),
-        ScaleMode::Stretch => format!("scale={target_w}:{target_h}:flags=fast_bilinear"),
-        ScaleMode::Center => format!(
-            "scale='min({target_w},iw)':'min({target_h},ih)':force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color={hex_bg}"
-        ),
+    let scale_filter = if passthrough_aspect {
+        format!("scale={target_w}:{target_h}:flags=fast_bilinear")
+    } else {
+        match scale_mode {
+            ScaleMode::Fill => format!(
+                "scale={target_w}:{target_h}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop={target_w}:{target_h}"
+            ),
+            ScaleMode::Fit => format!(
+                "scale={target_w}:{target_h}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color={hex_bg}"
+            ),
+            ScaleMode::Stretch => format!("scale={target_w}:{target_h}:flags=fast_bilinear"),
+            ScaleMode::Center => format!(
+                "scale='min({target_w},iw)':'min({target_h},ih)':force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color={hex_bg}"
+            ),
+        }
     };
 
     let speed = speed.clamp(0.1, 4.0);
@@ -61,30 +114,64 @@ pub fn build_video_filter(
     filters.join(",")
 }
 
-/// Maximum decode resolution for the single shared `ffmpeg` video stream.
-/// Capping decode at 1080p (8.3 MiB/frame instead of 33.2 MiB at 4K) cuts `ffmpeg`
-/// internal filter/buffer RAM by ~4x while remaining sharp on 3K/4K displays.
+/// Maximum decode resolution for the single shared `ffmpeg` video stream (High preset).
 pub const MAX_VIDEO_DECODE_WIDTH: u32 = 1920;
 pub const MAX_VIDEO_DECODE_HEIGHT: u32 = 1080;
 
 /// Compute the even `(width, height)` for a single shared `ffmpeg` video stream
 /// covering all connected monitors, capped at `MAX_VIDEO_DECODE_WIDTH x MAX_VIDEO_DECODE_HEIGHT`.
 pub fn compute_decode_dimensions(targets: &[(u32, u32)]) -> (u32, u32) {
+    compute_decode_dimensions_capped(
+        targets,
+        (MAX_VIDEO_DECODE_WIDTH, MAX_VIDEO_DECODE_HEIGHT),
+        None,
+        false,
+    )
+    .0
+}
+
+/// Compute the optimal even `(width, height)` for `ffmpeg` decode and whether `passthrough_aspect`
+/// (skipping software crop/pad) can be used.
+///
+/// When `hw_scale` is true and `source_dims` is known, we NEVER upscale in software:
+/// small videos stay at their native resolution, and large videos are downscaled to fit within
+/// `min(cap, largest_monitor)` while preserving aspect ratio for GPU XRender scaling.
+pub fn compute_decode_dimensions_capped(
+    targets: &[(u32, u32)],
+    cap: (u32, u32),
+    source_dims: Option<(u32, u32)>,
+    hw_scale: bool,
+) -> ((u32, u32), bool) {
     let (primary_w, primary_h) = targets
         .iter()
         .copied()
         .max_by_key(|&(w, h)| (w as u64) * (h as u64))
         .unwrap_or((1920, 1080));
+    let cap_w = cap.0.max(2).min(primary_w.max(2));
+    let cap_h = cap.1.max(2).min(primary_h.max(2));
+
+    if hw_scale {
+        if let Some((src_w, src_h)) = source_dims {
+            let src_w = src_w.max(2);
+            let src_h = src_h.max(2);
+            let scale = (cap_w as f64 / src_w as f64)
+                .min(cap_h as f64 / src_h as f64)
+                .min(1.0);
+            let w = (((src_w as f64 * scale).round() as u32).max(2)) & !1;
+            let h = (((src_h as f64 * scale).round() as u32).max(2)) & !1;
+            return ((w, h), true);
+        }
+    }
+
     let primary_w = primary_w.max(2);
     let primary_h = primary_h.max(2);
-
-    let scale = (MAX_VIDEO_DECODE_WIDTH as f64 / primary_w as f64)
-        .min(MAX_VIDEO_DECODE_HEIGHT as f64 / primary_h as f64)
+    let scale = (cap.0.max(2) as f64 / primary_w as f64)
+        .min(cap.1.max(2) as f64 / primary_h as f64)
         .min(1.0);
 
     let w = (((primary_w as f64 * scale).round() as u32).max(2)) & !1;
     let h = (((primary_h as f64 * scale).round() as u32).max(2)) & !1;
-    (w, h)
+    ((w, h), false)
 }
 
 /// Fast, low-overhead BGRX8888 scaler from `(src_w, src_h)` into `(dst_w, dst_h)`
@@ -198,7 +285,9 @@ pub struct VideoStream {
     bg_rgb: [u8; 3],
     speed: f32,
     fps: u32,
+    passthrough_aspect: bool,
     hwaccel: bool,
+    suspended: bool,
     frames_read: u64,
     child: Child,
     stdout: ChildStdout,
@@ -209,6 +298,7 @@ pub struct VideoStream {
 }
 
 impl VideoStream {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         path: &Path,
         target_w: u32,
@@ -217,6 +307,7 @@ impl VideoStream {
         bg_rgb: [u8; 3],
         speed: f32,
         max_fps: u32,
+        passthrough_aspect: bool,
     ) -> Result<Self, VideoError> {
         if !ffmpeg_available() {
             return Err(VideoError::FfmpegNotFound);
@@ -225,7 +316,7 @@ impl VideoStream {
         let target_w = target_w.max(2) & !1; // Ensure even dimensions for video filters
         let target_h = target_h.max(2) & !1;
         let fps = if max_fps == 0 {
-            30
+            24
         } else {
             max_fps.clamp(1, 60)
         };
@@ -233,7 +324,15 @@ impl VideoStream {
         // Software decode with `-threads 1` avoids 300–450 MiB CUDA/NVDEC context bloat
         // per process on NVIDIA systems (since rawvideo must live in CPU RAM anyway).
         let (child, stdout) = Self::spawn_process(
-            path, target_w, target_h, scale_mode, bg_rgb, speed, fps, false,
+            path,
+            target_w,
+            target_h,
+            scale_mode,
+            bg_rgb,
+            speed,
+            fps,
+            passthrough_aspect,
+            false,
         )?;
 
         let frame_bytes = (target_w as usize) * (target_h as usize) * 4;
@@ -245,7 +344,9 @@ impl VideoStream {
             bg_rgb,
             speed,
             fps,
+            passthrough_aspect,
             hwaccel: false,
+            suspended: false,
             frames_read: 0,
             child,
             stdout,
@@ -265,9 +366,18 @@ impl VideoStream {
         bg_rgb: [u8; 3],
         speed: f32,
         fps: u32,
+        passthrough_aspect: bool,
         hwaccel: bool,
     ) -> Result<(Child, ChildStdout), VideoError> {
-        let vf = build_video_filter(target_w, target_h, scale_mode, bg_rgb, speed, fps);
+        let vf = build_video_filter_with_options(
+            target_w,
+            target_h,
+            scale_mode,
+            bg_rgb,
+            speed,
+            fps,
+            passthrough_aspect,
+        );
 
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
@@ -285,6 +395,8 @@ impl VideoStream {
             "nobuffer",
             "-flags",
             "low_delay",
+            "-flags2",
+            "fast",
             "-probesize",
             "65536",
             "-analyzeduration",
@@ -322,9 +434,26 @@ impl VideoStream {
         Ok((child, stdout))
     }
 
+    /// Suspend (`SIGSTOP`) or resume (`SIGCONT`) the underlying `ffmpeg` child process
+    /// so paused / battery-paused / occluded states consume 0.0% CPU immediately.
+    pub fn set_suspended(&mut self, suspend: bool) {
+        if self.suspended == suspend {
+            return;
+        }
+        let pid = self.child.id() as libc::pid_t;
+        if pid > 0 {
+            let sig = if suspend { libc::SIGSTOP } else { libc::SIGCONT };
+            unsafe {
+                libc::kill(pid, sig);
+            }
+            self.suspended = suspend;
+        }
+    }
+
     fn kill_child(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        self.suspended = false;
     }
 
     /// Restart the underlying `ffmpeg` pipeline (optionally disabling hwaccel).
@@ -338,6 +467,7 @@ impl VideoStream {
             self.bg_rgb,
             self.speed,
             self.fps,
+            self.passthrough_aspect,
             hwaccel,
         )?;
         self.hwaccel = hwaccel;
@@ -517,6 +647,17 @@ mod tests {
         );
         assert_eq!(compute_decode_dimensions(&[(1920, 1080)]), (1920, 1080));
         assert_eq!(compute_decode_dimensions(&[(1366, 768)]), (1366, 768));
+
+        // Never upscale a 480p video when GPU scaling is enabled
+        assert_eq!(
+            compute_decode_dimensions_capped(&[(1920, 1080)], (1280, 720), Some((854, 480)), true),
+            ((854, 480), true)
+        );
+        // Downscale 4K video to Eco 540p cap when GPU scaling is enabled
+        assert_eq!(
+            compute_decode_dimensions_capped(&[(3840, 2160)], (960, 540), Some((3840, 2160)), true),
+            ((960, 540), true)
+        );
     }
 
     #[test]

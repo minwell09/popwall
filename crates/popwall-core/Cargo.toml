@@ -14,3 +14,4 @@ dirs.workspace = true
 thiserror.workspace = true
 image.workspace = true
 lz4_flex.workspace = true
+libc = "0.2"

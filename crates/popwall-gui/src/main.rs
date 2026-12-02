@@ -1,6 +1,6 @@
 use eframe::egui;
 use popwall_core::autostart;
-use popwall_core::config::{Config, ScaleMode};
+use popwall_core::config::{Config, QualityPreset, ScaleMode};
 use popwall_core::gif_engine::{effective_delay, load_gif_preview, CompressedPreviewFrame};
 use popwall_core::ipc::{send_command, DaemonCommand, DaemonResponse, DaemonStatus};
 use popwall_core::library::{
@@ -299,6 +299,7 @@ impl PopWallApp {
             scale_mode: Some(self.config.scale_mode),
             speed: Some(self.config.speed),
             max_fps: Some(self.config.max_fps),
+            quality: Some(self.config.quality),
         }) {
             Ok(DaemonResponse::Ok { message }) => {
                 self.set_notice(message, false);
@@ -598,6 +599,20 @@ impl eframe::App for PopWallApp {
                     );
                     ui.end_row();
 
+                    ui.label("Resource Mode:");
+                    egui::ComboBox::from_id_salt("quality_preset")
+                        .selected_text(self.config.quality.label())
+                        .show_ui(ui, |ui| {
+                            for preset in QualityPreset::all() {
+                                ui.selectable_value(
+                                    &mut self.config.quality,
+                                    *preset,
+                                    preset.label(),
+                                );
+                            }
+                        });
+                    ui.end_row();
+
                     ui.label("Max FPS (0 = native):");
                     ui.add(egui::Slider::new(&mut self.config.max_fps, 0..=60).suffix(" fps"));
                     ui.end_row();
@@ -617,7 +632,7 @@ impl eframe::App for PopWallApp {
                         if ui
                             .checkbox(
                                 &mut self.config.pause_when_occluded,
-                                "Pause when desktop is covered (maximized/fullscreen)",
+                                "Pause when desktop is covered (tiled/maximized/fullscreen)",
                             )
                             .changed()
                         {

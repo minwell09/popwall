@@ -75,6 +75,73 @@ impl std::str::FromStr for ScaleMode {
     }
 }
 
+/// Resource / decode resolution preset for live wallpapers.
+/// Lower resolutions dramatically cut CPU decode, pipe I/O, RAM, and compositor load
+/// while GPU XRender bilinear scaling keeps wallpapers smooth on high-DPI displays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum QualityPreset {
+    /// Max 960x540 decode (~2.0 MiB/frame) — lowest CPU, GPU, and RAM usage.
+    Eco,
+    /// Max 1280x720 decode (~3.6 MiB/frame) — best balance of sharpness and low resource use.
+    #[default]
+    Balanced,
+    /// Max 1920x1080 decode (~8.3 MiB/frame) — sharpest detail, higher CPU/RAM usage.
+    High,
+}
+
+impl QualityPreset {
+    pub fn all() -> &'static [QualityPreset] {
+        &[
+            QualityPreset::Eco,
+            QualityPreset::Balanced,
+            QualityPreset::High,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            QualityPreset::Eco => "Eco (540p — Lowest CPU/RAM)",
+            QualityPreset::Balanced => "Balanced (720p — Recommended)",
+            QualityPreset::High => "High (1080p)",
+        }
+    }
+
+    /// Maximum `(width, height)` decoded by `ffmpeg` or cached in hardware-scaled GIF mode.
+    pub fn max_decode_dims(self) -> (u32, u32) {
+        match self {
+            QualityPreset::Eco => (960, 540),
+            QualityPreset::Balanced => (1280, 720),
+            QualityPreset::High => (1920, 1080),
+        }
+    }
+}
+
+impl std::fmt::Display for QualityPreset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            QualityPreset::Eco => write!(f, "eco"),
+            QualityPreset::Balanced => write!(f, "balanced"),
+            QualityPreset::High => write!(f, "high"),
+        }
+    }
+}
+
+impl std::str::FromStr for QualityPreset {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "eco" | "low" | "540p" => Ok(QualityPreset::Eco),
+            "balanced" | "medium" | "med" | "720p" => Ok(QualityPreset::Balanced),
+            "high" | "1080p" => Ok(QualityPreset::High),
+            other => Err(format!(
+                "invalid quality preset '{other}' (expected: eco, balanced, high)"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -86,6 +153,8 @@ pub struct Config {
     pub speed: f32,
     /// Optional FPS cap (0 = use GIF's native frame delays).
     pub max_fps: u32,
+    /// Decode resolution preset controlling CPU/RAM/GPU usage.
+    pub quality: QualityPreset,
     /// Automatically pause animation when running on battery power.
     pub pause_on_battery: bool,
     /// Automatically pause animation when fullscreen/maximized windows cover all monitors.
@@ -102,7 +171,8 @@ impl Default for Config {
             current_wallpaper: None,
             scale_mode: ScaleMode::Fill,
             speed: 1.0,
-            max_fps: 30,
+            max_fps: 24,
+            quality: QualityPreset::Balanced,
             pause_on_battery: true,
             pause_when_occluded: true,
             background_color: [18, 20, 24],
@@ -177,6 +247,7 @@ mod tests {
             scale_mode: ScaleMode::Fit,
             speed: 1.5,
             max_fps: 24,
+            quality: QualityPreset::Eco,
             pause_on_battery: false,
             pause_when_occluded: true,
             background_color: [10, 20, 30],

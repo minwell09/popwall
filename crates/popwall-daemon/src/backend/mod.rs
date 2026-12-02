@@ -42,6 +42,22 @@ pub trait WallpaperBackend {
     ) -> Result<()> {
         self.present_frame(output_idx, bgrx, width, height)
     }
+    /// Present a single BGRX8888 frame across ALL non-occluded outputs, uploading the
+    /// source buffer once and scaling on the GPU for every visible monitor.
+    fn present_frame_scaled_all(
+        &mut self,
+        bgrx: &[u8],
+        width: u32,
+        height: u32,
+        scale_mode: ScaleMode,
+        bg_rgb: [u8; 3],
+    ) -> Result<()> {
+        let count = self.outputs().len();
+        for out_idx in 0..count {
+            self.present_frame_scaled(out_idx, bgrx, width, height, scale_mode, bg_rgb)?;
+        }
+        Ok(())
+    }
     /// Returns true if all outputs are currently occluded by fullscreen or maximized windows.
     fn is_occluded(&mut self) -> bool {
         false

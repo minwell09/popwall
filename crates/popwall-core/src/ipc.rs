@@ -1,4 +1,4 @@
-use crate::config::ScaleMode;
+use crate::config::{QualityPreset, ScaleMode};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -24,6 +24,8 @@ pub enum DaemonCommand {
         scale_mode: Option<ScaleMode>,
         speed: Option<f32>,
         max_fps: Option<u32>,
+        #[serde(default)]
+        quality: Option<QualityPreset>,
     },
     Pause,
     Resume,
@@ -45,6 +47,8 @@ pub struct DaemonStatus {
     pub scale_mode: ScaleMode,
     pub speed: f32,
     pub max_fps: u32,
+    #[serde(default)]
+    pub quality: QualityPreset,
     pub frame_count: usize,
     /// Approximate frame-cache memory in bytes (LZ4-compressed for GIF, single-frame buffer for Video).
     pub cache_bytes: u64,

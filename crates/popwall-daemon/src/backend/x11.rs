@@ -43,9 +43,6 @@ struct OcclusionAtoms {
     current_desktop: Atom,
     wm_desktop: Atom,
     wm_state: Atom,
-    state_fullscreen: Atom,
-    state_max_vert: Atom,
-    state_max_horz: Atom,
     state_hidden: Atom,
     wm_window_type: Atom,
     type_desktop: Atom,
@@ -69,6 +66,7 @@ pub struct X11Backend {
     occlusion_atoms: OcclusionAtoms,
     last_occlusion_check: Instant,
     cached_occluded: bool,
+    monitor_occluded: Vec<bool>,
 }
 
 fn detect_x11_monitors(
@@ -299,9 +297,6 @@ impl X11Backend {
         let state_skip_taskbar = intern(b"_NET_WM_STATE_SKIP_TASKBAR")?;
         let state_skip_pager = intern(b"_NET_WM_STATE_SKIP_PAGER")?;
         let state_sticky = intern(b"_NET_WM_STATE_STICKY")?;
-        let state_fullscreen = intern(b"_NET_WM_STATE_FULLSCREEN")?;
-        let state_max_vert = intern(b"_NET_WM_STATE_MAXIMIZED_VERT")?;
-        let state_max_horz = intern(b"_NET_WM_STATE_MAXIMIZED_HORZ")?;
         let state_hidden = intern(b"_NET_WM_STATE_HIDDEN")?;
         conn.change_property32(
             PropMode::REPLACE,
@@ -382,15 +377,13 @@ impl X11Backend {
             current_desktop,
             wm_desktop,
             wm_state,
-            state_fullscreen,
-            state_max_vert,
-            state_max_horz,
             state_hidden,
             wm_window_type: wm_type,
             type_desktop: wm_type_desktop,
             type_dock: wm_type_dock,
         };
 
+        let monitor_count = monitors.len();
         Ok(Self {
             conn,
             root,
@@ -405,6 +398,7 @@ impl X11Backend {
             occlusion_atoms,
             last_occlusion_check: Instant::now() - Duration::from_secs(10),
             cached_occluded: false,
+            monitor_occluded: vec![false; monitor_count],
         })
     }
 
@@ -477,7 +471,7 @@ impl X11Backend {
         self.next_shm_slot = 1 - slot_idx;
 
         let needs_alloc = match self.shm_slots[slot_idx].as_ref() {
-            Some(slot) => slot.byte_len < byte_len,
+            Some(slot) => slot.byte_len < byte_len || slot.byte_len > byte_len.saturating_mul(2),
             None => true,
         };
 
@@ -485,7 +479,10 @@ impl X11Backend {
             if let Some(old) = self.shm_slots[slot_idx].take() {
                 let _ = shm::detach(&self.conn, old.seg);
             }
-            let file = tempfile().context("failed to create X11 SHM tempfile")?;
+            // Prefer /dev/shm (RAM tmpfs) to avoid kernel dirty-page SSD writeback on /tmp.
+            let file = tempfile::tempfile_in("/dev/shm")
+                .or_else(|_| tempfile())
+                .context("failed to create X11 SHM tempfile")?;
             file.set_len(byte_len as u64)?;
             let mmap = unsafe { MmapMut::map_mut(&file)? };
             let seg = self.conn.generate_id()?;
@@ -543,7 +540,7 @@ impl X11Backend {
             .unwrap_or_default()
     }
 
-    fn compute_occluded(&self) -> bool {
+    fn compute_occluded(&mut self) -> bool {
         if self.monitors.is_empty() {
             return false;
         }
@@ -559,29 +556,22 @@ impl X11Backend {
             .unwrap_or_default();
 
         if clients.is_empty() {
+            self.monitor_occluded.fill(false);
             return false;
         }
 
+        // 16x9 coarse coverage grid per monitor (144 cells in [u64; 3], zero heap allocations).
+        // Detects fullscreen, maximized, Pop Shell auto-tiled windows, and overlapping normal windows.
+        const GRID_W: usize = 16;
+        const GRID_H: usize = 9;
+        const TOTAL_CELLS: u32 = (GRID_W * GRID_H) as u32;
+        const OCCLUDED_THRESHOLD: u32 = 122; // ~85% of monitor covered (leaves room for GNOME top bar)
+
+        let mut grids: Vec<[u64; 3]> = vec![[0u64; 3]; self.monitors.len()];
         let mut covered = vec![false; self.monitors.len()];
 
         for win in clients {
             if win == self.window {
-                continue;
-            }
-
-            let states = self.get_atom_list_prop(win, atoms.wm_state);
-            if states.contains(&atoms.state_hidden) {
-                continue;
-            }
-            let is_fullscreen = states.contains(&atoms.state_fullscreen);
-            let is_maximized =
-                states.contains(&atoms.state_max_vert) && states.contains(&atoms.state_max_horz);
-            if !is_fullscreen && !is_maximized {
-                continue;
-            }
-
-            let types = self.get_atom_list_prop(win, atoms.wm_window_type);
-            if types.contains(&atoms.type_desktop) || types.contains(&atoms.type_dock) {
                 continue;
             }
 
@@ -591,6 +581,16 @@ impl X11Backend {
                         continue;
                     }
                 }
+            }
+
+            let states = self.get_atom_list_prop(win, atoms.wm_state);
+            if states.contains(&atoms.state_hidden) {
+                continue;
+            }
+
+            let types = self.get_atom_list_prop(win, atoms.wm_window_type);
+            if types.contains(&atoms.type_desktop) || types.contains(&atoms.type_dock) {
+                continue;
             }
 
             let attrs = match self
@@ -610,6 +610,9 @@ impl X11Backend {
                 Some(g) => g,
                 None => continue,
             };
+            if geom.width < 120 || geom.height < 120 {
+                continue;
+            }
             let coords = match self
                 .conn
                 .translate_coordinates(win, self.root, 0, 0)
@@ -631,27 +634,49 @@ impl X11Backend {
                 }
                 let mx0 = mon.x as i64;
                 let my0 = mon.y as i64;
-                let mx1 = mx0 + mon.width as i64;
-                let my1 = my0 + mon.height as i64;
+                let mw = mon.width.max(1) as i64;
+                let mh = mon.height.max(1) as i64;
+                let mx1 = mx0 + mw;
+                let my1 = my0 + mh;
 
-                let inter_w = (wx1.min(mx1) - wx0.max(mx0)).max(0);
-                let inter_h = (wy1.min(my1) - wy0.max(my0)).max(0);
-                let inter_area = inter_w * inter_h;
-                let mon_area = (mon.width as i64) * (mon.height as i64);
+                let ix0 = wx0.max(mx0);
+                let iy0 = wy0.max(my0);
+                let ix1 = wx1.min(mx1);
+                let iy1 = wy1.min(my1);
+                if ix1 <= ix0 || iy1 <= iy0 {
+                    continue;
+                }
 
-                // Maximized windows on GNOME leave a small top panel (~27px), so >=80% coverage
-                // reliably indicates the monitor's desktop wallpaper is hidden.
-                if mon_area > 0 && inter_area * 100 >= mon_area * 80 {
+                // Mark every grid cell whose center lies inside the window's intersection.
+                let gx_start = (((ix0 - mx0) * GRID_W as i64) / mw).clamp(0, GRID_W as i64) as usize;
+                let gx_end =
+                    (((ix1 - mx0) * GRID_W as i64 + mw - 1) / mw).clamp(0, GRID_W as i64) as usize;
+                let gy_start = (((iy0 - my0) * GRID_H as i64) / mh).clamp(0, GRID_H as i64) as usize;
+                let gy_end =
+                    (((iy1 - my0) * GRID_H as i64 + mh - 1) / mh).clamp(0, GRID_H as i64) as usize;
+
+                let grid = &mut grids[idx];
+                for gy in gy_start..gy_end {
+                    let row_base = gy * GRID_W;
+                    for gx in gx_start..gx_end {
+                        let bit = row_base + gx;
+                        grid[bit / 64] |= 1u64 << (bit % 64);
+                    }
+                }
+
+                let filled = grid[0].count_ones() + grid[1].count_ones() + grid[2].count_ones();
+                if filled >= OCCLUDED_THRESHOLD.min(TOTAL_CELLS) {
                     covered[idx] = true;
                 }
             }
 
             if covered.iter().all(|&c| c) {
-                return true;
+                break;
             }
         }
 
-        covered.iter().all(|&c| c)
+        self.monitor_occluded = covered;
+        self.monitor_occluded.iter().all(|&c| c)
     }
 }
 
@@ -687,11 +712,148 @@ impl WallpaperBackend for X11Backend {
         width: u32,
         height: u32,
     ) -> Result<()> {
+        if self.monitor_occluded.get(output_idx).copied().unwrap_or(false) {
+            return Ok(());
+        }
         let Some(mon) = self.monitors.get(output_idx).cloned() else {
             return Ok(());
         };
         self.upload_bgrx(self.window, bgrx, width, height, mon.x, mon.y)?;
         self.conn.flush()?;
+        Ok(())
+    }
+
+    fn present_frame_scaled_all(
+        &mut self,
+        bgrx: &[u8],
+        width: u32,
+        height: u32,
+        scale_mode: ScaleMode,
+        bg_rgb: [u8; 3],
+    ) -> Result<()> {
+        let visible_indices: Vec<usize> = (0..self.monitors.len())
+            .filter(|&i| !self.monitor_occluded.get(i).copied().unwrap_or(false))
+            .collect();
+        if visible_indices.is_empty() {
+            return Ok(());
+        }
+
+        // Single visible monitor with exact 1:1 dimensions: upload directly to desktop window.
+        if visible_indices.len() == 1 {
+            let mon = &self.monitors[visible_indices[0]];
+            if width == mon.width && height == mon.height {
+                let (mx, my) = (mon.x, mon.y);
+                self.upload_bgrx(self.window, bgrx, width, height, mx, my)?;
+                self.conn.flush()?;
+                return Ok(());
+            }
+        }
+
+        // GPU XRender path: upload source frame via MIT-SHM ONCE, then composite onto every
+        // visible monitor in a single X11 batch + single flush.
+        if self.render.is_some() {
+            let (src_pm, src_pic, win_pic) = {
+                let render_state = self.render.as_mut().unwrap();
+                let needs_pixmap = match render_state.src_pixmap {
+                    Some((_, _, pw, ph)) => pw != width || ph != height,
+                    None => true,
+                };
+                if needs_pixmap {
+                    if let Some((old_pm, old_pic, _, _)) = render_state.src_pixmap.take() {
+                        let _ = render::free_picture(&self.conn, old_pic);
+                        let _ = self.conn.free_pixmap(old_pm);
+                    }
+                    let pm = self.conn.generate_id()?;
+                    self.conn.create_pixmap(
+                        self.depth,
+                        pm,
+                        self.window,
+                        width as u16,
+                        height as u16,
+                    )?;
+                    let pic = self.conn.generate_id()?;
+                    render::create_picture(
+                        &self.conn,
+                        pic,
+                        pm,
+                        render_state.pict_format,
+                        &render::CreatePictureAux::new(),
+                    )?;
+                    let _ = render::set_picture_filter(&self.conn, pic, b"bilinear", &[]);
+                    render_state.src_pixmap = Some((pm, pic, width, height));
+                }
+                let (pm, pic, _, _) = render_state.src_pixmap.unwrap();
+                (pm, pic, render_state.win_pic)
+            };
+
+            self.upload_bgrx(src_pm, bgrx, width, height, 0, 0)?;
+
+            for idx in visible_indices {
+                let mon = self.monitors[idx].clone();
+                let (ox, oy, rw, rh, crop_x, crop_y, crop_w, crop_h) =
+                    compute_scale_layout(width, height, mon.width, mon.height, scale_mode);
+
+                if ox > 0 || oy > 0 || rw < mon.width || rh < mon.height {
+                    let color = render::Color {
+                        red: (bg_rgb[0] as u16) * 257,
+                        green: (bg_rgb[1] as u16) * 257,
+                        blue: (bg_rgb[2] as u16) * 257,
+                        alpha: 0xFFFF,
+                    };
+                    render::fill_rectangles(
+                        &self.conn,
+                        render::PictOp::SRC,
+                        win_pic,
+                        color,
+                        &[Rectangle {
+                            x: mon.x,
+                            y: mon.y,
+                            width: mon.width as u16,
+                            height: mon.height as u16,
+                        }],
+                    )?;
+                }
+
+                let sx = ((crop_w as f64 / rw.max(1) as f64) * 65536.0).round() as i32;
+                let sy = ((crop_h as f64 / rh.max(1) as f64) * 65536.0).round() as i32;
+                let tx = ((crop_x as f64) * 65536.0).round() as i32;
+                let ty = ((crop_y as f64) * 65536.0).round() as i32;
+                let transform = render::Transform {
+                    matrix11: sx,
+                    matrix12: 0,
+                    matrix13: tx,
+                    matrix21: 0,
+                    matrix22: sy,
+                    matrix23: ty,
+                    matrix31: 0,
+                    matrix32: 0,
+                    matrix33: 65536,
+                };
+                render::set_picture_transform(&self.conn, src_pic, transform)?;
+                render::composite(
+                    &self.conn,
+                    render::PictOp::SRC,
+                    src_pic,
+                    x11rb::NONE,
+                    win_pic,
+                    0,
+                    0,
+                    0,
+                    0,
+                    mon.x.saturating_add(ox as i16),
+                    mon.y.saturating_add(oy as i16),
+                    rw as u16,
+                    rh as u16,
+                )?;
+            }
+            self.conn.flush()?;
+            return Ok(());
+        }
+
+        // Fallback if XRender is unavailable.
+        for idx in visible_indices {
+            self.present_frame_scaled(idx, bgrx, width, height, scale_mode, bg_rgb)?;
+        }
         Ok(())
     }
 
@@ -830,7 +992,12 @@ impl WallpaperBackend for X11Backend {
     }
 
     fn is_occluded(&mut self) -> bool {
-        if self.last_occlusion_check.elapsed() >= Duration::from_millis(500) {
+        let interval = if self.cached_occluded {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(1000)
+        };
+        if self.last_occlusion_check.elapsed() >= interval {
             self.cached_occluded = self.compute_occluded();
             self.last_occlusion_check = Instant::now();
         }
