@@ -24,9 +24,9 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Set a GIF as your live desktop wallpaper (starts daemon automatically if needed)
+    /// Set a GIF or Video as your live desktop wallpaper (starts daemon automatically if needed)
     Set {
-        /// Path to a .gif file or a wallpaper name from your library
+        /// Path to a .gif/.mp4/.webm/.mkv/.mov file or a wallpaper name from your library
         target: String,
         /// Scaling mode: fill, fit, stretch, center
         #[arg(long)]
@@ -50,7 +50,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Manage your local GIF wallpaper library
+    /// Manage your local GIF & Video wallpaper library
     Library {
         #[command(subcommand)]
         action: LibraryAction,
@@ -74,11 +74,11 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum LibraryAction {
-    /// List all GIFs in the library
+    /// List all GIF & Video wallpapers in the library
     List,
-    /// Import a GIF file into the library
+    /// Import a GIF or Video file into the library
     Add { path: PathBuf },
-    /// Remove a GIF from the library
+    /// Remove a wallpaper from the library
     Remove { name: String },
 }
 
@@ -281,7 +281,7 @@ fn main() -> Result<()> {
             println!(
                 "Video/FFmpeg:{}",
                 if ffmpeg_available() {
-                    " available (.mp4, .webm, .mkv, .mov)"
+                    " available (.mp4, .webm, .mkv, .mov, .m4v, .avi, .ogv)"
                 } else {
                     " not installed (install with: sudo apt install ffmpeg)"
                 }

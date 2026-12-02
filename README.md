@@ -7,12 +7,13 @@
 ## Features
 
 - **GIF & Video Wallpapers**:
-  - **GIF (`.gif`)**: Pure-Rust decoder with **lossless LZ4 in-RAM frame caching** — cuts RAM usage by **5x–15x** with **zero quality loss** and <1ms frame decompression.
-  - **Video (`.mp4`, `.webm`, `.mkv`, `.mov`)**: Hardware-accelerated streaming (`ffmpeg -hwaccel auto`) keeping only **1 frame in RAM** at any time (~8 MiB at 1080p) regardless of video length or 4K resolution.
+  - **GIF (`.gif`)**: Pure-Rust streaming decoder with **zero-allocation lossless LZ4 in-RAM caching** (cuts RAM usage by **5x–15x** with zero quality loss and <1ms decompression). Huge GIFs exceeding the 96 MiB RAM budget automatically switch to **1-frame-at-a-time streaming mode**.
+  - **Video (`.mp4`, `.webm`, `.mkv`, `.mov`, `.m4v`, `.avi`, `.ogv`)**: Hardware-accelerated streaming (`ffmpeg -hwaccel auto`, with automatic software fallback) keeping only **1 frame in RAM** at any time (~8 MiB at 1080p) regardless of video length or 4K resolution.
+  - **Multi-Monitor Deduplication**: Identical monitor resolutions share a single LZ4 cache or `ffmpeg` pipeline.
 - **Dual Pop!_OS Display Support**:
   - **Pop!_OS 24.04+ (COSMIC / Wayland)**: Native `zwlr_layer_shell_v1` (`Layer::Background`) with double-buffered `wl_shm` and multi-monitor support.
   - **Pop!_OS 22.04 (GNOME / Pop Shell / X11)**: Native X11 `_NET_WM_WINDOW_TYPE_DESKTOP` surface pinned behind all windows across all workspaces.
-- **Native Desktop GUI (`popwall-gui`)**: COSMIC-inspired dark interface with live animated GIF preview, video thumbnail preview, drag-and-drop import, library management, scaling modes, speed/FPS controls, and autostart toggle.
+- **Native Desktop GUI (`popwall-gui`)**: COSMIC-inspired dark interface with low-RAM single-texture animated GIF & video clip preview, drag-and-drop import, library management, scaling modes, speed/FPS controls, and autostart toggle.
 - **CLI (`popwall`) + Background Daemon (`popwall-daemon`)**: Scriptable Unix-socket IPC (`set`, `pause`, `resume`, `stop`, `status`, `library`, `autostart`).
 - **Battery Friendly**: Optional FPS cap and automatic pause when your laptop is running on battery power.
 

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const SUPPORTED_VIDEO_EXTENSIONS: &[&str] = &["mp4", "webm", "mkv", "mov"];
+pub const SUPPORTED_VIDEO_EXTENSIONS: &[&str] = &["mp4", "webm", "mkv", "mov", "m4v", "avi", "ogv"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -25,7 +25,7 @@ impl std::fmt::Display for MediaKind {
 pub enum LibraryError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("unsupported media format (expected .gif, .mp4, .webm, .mkv, or .mov): {0}")]
+    #[error("unsupported media format (expected .gif, .mp4, .webm, .mkv, .mov, .m4v, .avi, or .ogv): {0}")]
     UnsupportedFormat(PathBuf),
     #[error("wallpaper not found: {0}")]
     NotFound(String),

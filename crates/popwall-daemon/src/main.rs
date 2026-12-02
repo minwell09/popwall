@@ -1,10 +1,13 @@
 mod backend;
 
 use anyhow::{bail, Context, Result};
-use backend::{create_backend, WallpaperBackend};
+use backend::{create_backend, OutputInfo, WallpaperBackend};
 use clap::Parser;
 use popwall_core::config::Config;
-use popwall_core::gif_engine::{effective_delay, GifAnimation, RenderedFrame};
+use popwall_core::gif_engine::{
+    effective_delay, render_gif_file_for_targets, GifLoadResult, GifStream, RenderedFrame,
+    DEFAULT_GIF_CACHE_BUDGET_BYTES,
+};
 use popwall_core::ipc::{default_socket_path, DaemonCommand, DaemonResponse, DaemonStatus};
 use popwall_core::library::{detect_media_kind, MediaKind};
 use popwall_core::session::is_on_battery;
@@ -40,18 +43,48 @@ struct IpcRequest {
     reply_tx: Sender<DaemonResponse>,
 }
 
+/// Deduplicate connected monitor resolutions so identical monitors share a single
+/// LZ4 GIF cache or a single `ffmpeg` video stream.
+fn deduplicate_outputs(outputs: &[OutputInfo]) -> (Vec<(u32, u32)>, Vec<usize>) {
+    let mut unique: Vec<(u32, u32)> = Vec::new();
+    let mut output_to_unique: Vec<usize> = Vec::with_capacity(outputs.len());
+    for out in outputs {
+        let dims = (out.width.max(1), out.height.max(1));
+        if let Some(idx) = unique.iter().position(|&d| d == dims) {
+            output_to_unique.push(idx);
+        } else {
+            output_to_unique.push(unique.len());
+            unique.push(dims);
+        }
+    }
+    (unique, output_to_unique)
+}
+
 enum ActiveMedia {
-    Gif {
+    GifCached {
         path: PathBuf,
-        /// Per-output lossless LZ4-compressed frames: `frames_per_output[output_idx][frame_idx]`.
-        frames_per_output: Vec<Vec<RenderedFrame>>,
+        /// Per-unique-resolution lossless LZ4-compressed frames: `frames_per_res[res_idx][frame_idx]`.
+        frames_per_res: Vec<Vec<RenderedFrame>>,
+        /// Maps each connected monitor index to its `frames_per_res` index.
+        output_to_res: Vec<usize>,
         frame_count: usize,
+        cache_bytes: u64,
+    },
+    GifStreaming {
+        path: PathBuf,
+        stream: GifStream,
+        /// Unique `(width, height)` targets to scale each streamed frame into.
+        unique_res: Vec<(u32, u32)>,
+        /// Maps each connected monitor index to its `unique_res` index.
+        output_to_res: Vec<usize>,
         cache_bytes: u64,
     },
     Video {
         path: PathBuf,
-        /// One streaming ffmpeg pipeline per connected monitor (1 frame in RAM at a time).
+        /// One streaming `ffmpeg` pipeline per unique monitor resolution (1 frame in RAM at a time).
         streams: Vec<VideoStream>,
+        /// Maps each connected monitor index to its `streams` index.
+        output_to_stream: Vec<usize>,
         frame_delay: Duration,
         cache_bytes: u64,
     },
@@ -60,29 +93,32 @@ enum ActiveMedia {
 impl ActiveMedia {
     fn path(&self) -> &Path {
         match self {
-            ActiveMedia::Gif { path, .. } | ActiveMedia::Video { path, .. } => path,
+            ActiveMedia::GifCached { path, .. }
+            | ActiveMedia::GifStreaming { path, .. }
+            | ActiveMedia::Video { path, .. } => path,
         }
     }
 
     fn kind_label(&self) -> &'static str {
         match self {
-            ActiveMedia::Gif { .. } => "gif (lz4-lossless)",
+            ActiveMedia::GifCached { .. } => "gif (lz4-lossless)",
+            ActiveMedia::GifStreaming { .. } => "gif (low-ram-stream)",
             ActiveMedia::Video { .. } => "video (ffmpeg-stream)",
         }
     }
 
     fn frame_count(&self) -> usize {
         match self {
-            ActiveMedia::Gif { frame_count, .. } => *frame_count,
-            ActiveMedia::Video { .. } => 0,
+            ActiveMedia::GifCached { frame_count, .. } => *frame_count,
+            ActiveMedia::GifStreaming { .. } | ActiveMedia::Video { .. } => 0,
         }
     }
 
     fn cache_bytes(&self) -> u64 {
         match self {
-            ActiveMedia::Gif { cache_bytes, .. } | ActiveMedia::Video { cache_bytes, .. } => {
-                *cache_bytes
-            }
+            ActiveMedia::GifCached { cache_bytes, .. }
+            | ActiveMedia::GifStreaming { cache_bytes, .. }
+            | ActiveMedia::Video { cache_bytes, .. } => *cache_bytes,
         }
     }
 }
@@ -90,7 +126,7 @@ impl ActiveMedia {
 fn load_media(path: &Path, backend: &dyn WallpaperBackend, cfg: &Config) -> Result<ActiveMedia> {
     let kind = detect_media_kind(path).with_context(|| {
         format!(
-            "unsupported wallpaper format: {} (expected .gif, .mp4, .webm, .mkv, .mov)",
+            "unsupported wallpaper format: {} (expected .gif, .mp4, .webm, .mkv, .mov, .m4v, .avi, .ogv)",
             path.display()
         )
     })?;
@@ -102,47 +138,65 @@ fn load_media(path: &Path, backend: &dyn WallpaperBackend, cfg: &Config) -> Resu
 }
 
 fn load_gif(path: &Path, backend: &dyn WallpaperBackend, cfg: &Config) -> Result<ActiveMedia> {
-    info!("Loading GIF wallpaper: {}", path.display());
-    let anim = GifAnimation::from_file(path)
-        .with_context(|| format!("failed to decode GIF {}", path.display()))?;
-    let meta = anim.metadata();
-    info!(
-        "Decoded {}x{} GIF ({} frames, total {:.2}s)",
-        meta.width,
-        meta.height,
-        meta.frame_count,
-        meta.total_duration.as_secs_f32()
-    );
-
+    info!("Loading GIF wallpaper (streaming): {}", path.display());
     let outputs = backend.outputs();
-    let mut frames_per_output = Vec::with_capacity(outputs.len());
-    let mut cache_bytes: u64 = 0;
-
-    for out in &outputs {
-        info!(
-            "Pre-scaling & LZ4-compressing {} frames for {} ({}x{}, mode={})",
-            meta.frame_count, out.name, out.width, out.height, cfg.scale_mode
-        );
-        let frames =
-            anim.render_for_target(out.width, out.height, cfg.scale_mode, cfg.background_color);
-        let compressed_sum: u64 = frames.iter().map(|f| f.compressed_bytes() as u64).sum();
-        let raw_sum = (out.width as u64) * (out.height as u64) * 4 * (meta.frame_count as u64);
-        info!(
-            "Lossless LZ4 cache for {}: {:.2} MiB (down from {:.2} MiB raw)",
-            out.name,
-            compressed_sum as f64 / (1024.0 * 1024.0),
-            raw_sum as f64 / (1024.0 * 1024.0)
-        );
-        cache_bytes += compressed_sum;
-        frames_per_output.push(frames);
+    if outputs.is_empty() {
+        bail!("no display outputs available");
     }
 
-    Ok(ActiveMedia::Gif {
-        path: path.to_path_buf(),
-        frames_per_output,
-        frame_count: meta.frame_count,
-        cache_bytes,
-    })
+    let (unique_res, output_to_res) = deduplicate_outputs(&outputs);
+    let result = render_gif_file_for_targets(
+        path,
+        &unique_res,
+        cfg.scale_mode,
+        cfg.background_color,
+        DEFAULT_GIF_CACHE_BUDGET_BYTES,
+    )
+    .with_context(|| format!("failed to decode GIF {}", path.display()))?;
+
+    match result {
+        GifLoadResult::Cached {
+            frames_per_target,
+            frame_count,
+            cache_bytes,
+        } => {
+            info!(
+                "Loaded GIF ({} frames, {} unique resolution(s) for {} output(s)) into lossless LZ4 cache: {:.2} MiB",
+                frame_count,
+                unique_res.len(),
+                outputs.len(),
+                cache_bytes as f64 / (1024.0 * 1024.0)
+            );
+            Ok(ActiveMedia::GifCached {
+                path: path.to_path_buf(),
+                frames_per_res: frames_per_target,
+                output_to_res,
+                frame_count,
+                cache_bytes,
+            })
+        }
+        GifLoadResult::ExceedsBudget => {
+            let single_frame_bytes: u64 = unique_res
+                .iter()
+                .map(|&(w, h)| (w as u64) * (h as u64) * 4)
+                .max()
+                .unwrap_or(0);
+            info!(
+                "GIF exceeds {:.0} MiB LZ4 cache budget; switching to low-RAM streaming mode (~{:.2} MiB buffer)",
+                DEFAULT_GIF_CACHE_BUDGET_BYTES as f64 / (1024.0 * 1024.0),
+                single_frame_bytes as f64 / (1024.0 * 1024.0)
+            );
+            let stream = GifStream::open(path, cfg.scale_mode, cfg.background_color)
+                .with_context(|| format!("failed to open GIF stream {}", path.display()))?;
+            Ok(ActiveMedia::GifStreaming {
+                path: path.to_path_buf(),
+                stream,
+                unique_res,
+                output_to_res,
+                cache_bytes: single_frame_bytes,
+            })
+        }
+    }
 }
 
 fn load_video(path: &Path, backend: &dyn WallpaperBackend, cfg: &Config) -> Result<ActiveMedia> {
@@ -152,15 +206,16 @@ fn load_video(path: &Path, backend: &dyn WallpaperBackend, cfg: &Config) -> Resu
         bail!("no display outputs available");
     }
 
-    let mut streams = Vec::with_capacity(outputs.len());
+    let (unique_res, output_to_stream) = deduplicate_outputs(&outputs);
+    let mut streams = Vec::with_capacity(unique_res.len());
     let mut cache_bytes: u64 = 0;
     let mut frame_delay = Duration::from_millis(33);
 
-    for out in &outputs {
+    for &(w, h) in &unique_res {
         let stream = VideoStream::spawn(
             path,
-            out.width,
-            out.height,
+            w,
+            h,
             cfg.scale_mode,
             cfg.background_color,
             cfg.speed,
@@ -168,19 +223,21 @@ fn load_video(path: &Path, backend: &dyn WallpaperBackend, cfg: &Config) -> Resu
         )
         .with_context(|| format!("failed to start video stream for {}", path.display()))?;
         frame_delay = stream.frame_delay;
-        cache_bytes += (stream.width as u64) * (stream.height as u64) * 4;
+        cache_bytes = cache_bytes.max((stream.width as u64) * (stream.height as u64) * 4);
         streams.push(stream);
     }
 
     info!(
-        "Streaming video on {} output(s) (single-frame buffer: {:.2} MiB)",
+        "Streaming video using {} ffmpeg pipeline(s) for {} output(s) (single-frame buffer: {:.2} MiB)",
         streams.len(),
+        outputs.len(),
         cache_bytes as f64 / (1024.0 * 1024.0)
     );
 
     Ok(ActiveMedia::Video {
         path: path.to_path_buf(),
         streams,
+        output_to_stream,
         frame_delay,
         cache_bytes,
     })
@@ -249,7 +306,7 @@ fn handle_client(mut stream: UnixStream, req_tx: Sender<IpcRequest>) {
             let (reply_tx, reply_rx) = mpsc::channel();
             if req_tx.send(IpcRequest { command, reply_tx }).is_ok() {
                 reply_rx
-                    .recv_timeout(Duration::from_secs(10))
+                    .recv_timeout(Duration::from_secs(15))
                     .unwrap_or_else(|_| DaemonResponse::Error {
                         message: "daemon timed out processing command".to_string(),
                     })
@@ -322,7 +379,7 @@ fn main() -> Result<()> {
     let mut next_frame_at = Instant::now();
     let mut last_battery_check = Instant::now() - Duration::from_secs(10);
     let mut on_battery = false;
-    // Single reusable scratch buffer for LZ4 GIF decompression or Video frame reads.
+    // Single reusable scratch buffer for zero-alloc LZ4 decompression, GIF scaling, or Video frame reads.
     let mut scratch_buf: Vec<u8> = Vec::new();
 
     while running.load(Ordering::Relaxed) {
@@ -346,8 +403,11 @@ fn main() -> Result<()> {
                     }
                     cfg.sanitize();
 
-                    // Drop previous active media first (cleanly terminates any previous ffmpeg child)
+                    // Drop previous active media & release scratch buffer before loading new media
                     active = None;
+                    scratch_buf.clear();
+                    scratch_buf.shrink_to_fit();
+
                     match load_media(&path, backend.as_ref(), &cfg) {
                         Ok(loaded) => {
                             cfg.current_wallpaper = Some(loaded.path().to_path_buf());
@@ -389,6 +449,8 @@ fn main() -> Result<()> {
                         cfg = new_cfg;
                         if let Some(path) = cfg.current_wallpaper.clone() {
                             active = None;
+                            scratch_buf.clear();
+                            scratch_buf.shrink_to_fit();
                             if let Ok(loaded) = load_media(&path, backend.as_ref(), &cfg) {
                                 active = Some(loaded);
                                 frame_idx = 0;
@@ -449,24 +511,31 @@ fn main() -> Result<()> {
         let now = Instant::now();
         if !paused && !battery_paused && now >= next_frame_at {
             match active.as_mut() {
-                Some(ActiveMedia::Gif {
-                    frames_per_output,
+                Some(ActiveMedia::GifCached {
+                    frames_per_res,
+                    output_to_res,
                     frame_count,
                     ..
                 }) if *frame_count > 0 => {
                     let mut delay = Duration::from_millis(100);
-                    for (out_idx, out_frames) in frames_per_output.iter().enumerate() {
-                        if let Some(frame) = out_frames.get(frame_idx % out_frames.len()) {
+                    for (res_idx, res_frames) in frames_per_res.iter().enumerate() {
+                        if let Some(frame) = res_frames.get(frame_idx % res_frames.len()) {
                             delay = effective_delay(frame.delay, cfg.speed, cfg.max_fps);
                             match frame.decompress_into(&mut scratch_buf) {
                                 Ok(()) => {
-                                    if let Err(err) = backend.present_frame(
-                                        out_idx,
-                                        &scratch_buf,
-                                        frame.width,
-                                        frame.height,
-                                    ) {
-                                        warn!("Failed to present GIF frame on output {out_idx}: {err:#}");
+                                    for (out_idx, &mapped_res) in output_to_res.iter().enumerate() {
+                                        if mapped_res == res_idx {
+                                            if let Err(err) = backend.present_frame(
+                                                out_idx,
+                                                &scratch_buf,
+                                                frame.width,
+                                                frame.height,
+                                            ) {
+                                                warn!(
+                                                    "Failed to present GIF frame on output {out_idx}: {err:#}"
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                                 Err(err) => warn!("{err}"),
@@ -476,29 +545,77 @@ fn main() -> Result<()> {
                     frame_idx = (frame_idx + 1) % *frame_count;
                     next_frame_at = now + delay;
                 }
+                Some(ActiveMedia::GifStreaming {
+                    stream,
+                    unique_res,
+                    output_to_res,
+                    ..
+                }) => match stream.next_rgba_frame() {
+                    Ok(rgba_frame) => {
+                        let delay = effective_delay(rgba_frame.delay, cfg.speed, cfg.max_fps);
+                        for (res_idx, &(w, h)) in unique_res.iter().enumerate() {
+                            stream.scale_frame_into(&rgba_frame, w, h, &mut scratch_buf);
+                            for (out_idx, &mapped_res) in output_to_res.iter().enumerate() {
+                                if mapped_res == res_idx {
+                                    if let Err(err) =
+                                        backend.present_frame(out_idx, &scratch_buf, w, h)
+                                    {
+                                        warn!(
+                                            "Failed to present streamed GIF frame on output {out_idx}: {err:#}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        next_frame_at = now + delay;
+                    }
+                    Err(err) => {
+                        warn!("GIF stream read error: {err}");
+                        next_frame_at = now + Duration::from_millis(250);
+                    }
+                },
                 Some(ActiveMedia::Video {
                     streams,
+                    output_to_stream,
                     frame_delay,
                     ..
                 }) => {
-                    for (out_idx, stream) in streams.iter_mut().enumerate() {
+                    let mut had_error = false;
+                    for (stream_idx, stream) in streams.iter_mut().enumerate() {
                         match stream.read_next_frame(&mut scratch_buf) {
                             Ok(()) => {
-                                if let Err(err) = backend.present_frame(
-                                    out_idx,
-                                    &scratch_buf,
-                                    stream.width,
-                                    stream.height,
-                                ) {
-                                    warn!("Failed to present video frame on output {out_idx}: {err:#}");
+                                for (out_idx, &mapped) in output_to_stream.iter().enumerate() {
+                                    if mapped == stream_idx {
+                                        if let Err(err) = backend.present_frame(
+                                            out_idx,
+                                            &scratch_buf,
+                                            stream.width,
+                                            stream.height,
+                                        ) {
+                                            warn!(
+                                                "Failed to present video frame on output {out_idx}: {err:#}"
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             Err(err) => {
-                                warn!("Video stream read error on output {out_idx}: {err}");
+                                had_error = true;
+                                warn!(
+                                    "Video stream read error on stream {stream_idx} ({err}); restarting pipeline..."
+                                );
+                                if let Err(re_err) = stream.restart(false) {
+                                    warn!("Failed to restart video stream {stream_idx}: {re_err}");
+                                }
                             }
                         }
                     }
-                    next_frame_at = now + *frame_delay;
+                    next_frame_at = now
+                        + if had_error {
+                            Duration::from_millis(250)
+                        } else {
+                            *frame_delay
+                        };
                 }
                 _ => {}
             }
