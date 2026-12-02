@@ -1,13 +1,32 @@
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+
+pub const SUPPORTED_VIDEO_EXTENSIONS: &[&str] = &["mp4", "webm", "mkv", "mov"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKind {
+    Gif,
+    Video,
+}
+
+impl std::fmt::Display for MediaKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MediaKind::Gif => write!(f, "gif"),
+            MediaKind::Video => write!(f, "video"),
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum LibraryError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("file is not a .gif: {0}")]
-    NotAGif(PathBuf),
+    #[error("unsupported media format (expected .gif, .mp4, .webm, .mkv, or .mov): {0}")]
+    UnsupportedFormat(PathBuf),
     #[error("wallpaper not found: {0}")]
     NotFound(String),
 }
@@ -16,6 +35,7 @@ pub enum LibraryError {
 pub struct LibraryEntry {
     pub name: String,
     pub path: PathBuf,
+    pub kind: MediaKind,
     pub size_bytes: u64,
 }
 
@@ -50,18 +70,21 @@ impl WallpaperLibrary {
         for item in fs::read_dir(&self.root)? {
             let item = item?;
             let path = item.path();
-            if path.is_file() && is_gif_path(&path) {
-                let size_bytes = item.metadata().map(|m| m.len()).unwrap_or(0);
-                let name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("unknown.gif")
-                    .to_string();
-                entries.push(LibraryEntry {
-                    name,
-                    path,
-                    size_bytes,
-                });
+            if path.is_file() {
+                if let Some(kind) = detect_media_kind(&path) {
+                    let size_bytes = item.metadata().map(|m| m.len()).unwrap_or(0);
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    entries.push(LibraryEntry {
+                        name,
+                        path,
+                        kind,
+                        size_bytes,
+                    });
+                }
             }
         }
         entries.sort_by_key(|a| a.name.to_lowercase());
@@ -72,9 +95,8 @@ impl WallpaperLibrary {
         if !src.exists() {
             return Err(LibraryError::NotFound(src.display().to_string()));
         }
-        if !is_gif_path(src) {
-            return Err(LibraryError::NotAGif(src.to_path_buf()));
-        }
+        let kind = detect_media_kind(src)
+            .ok_or_else(|| LibraryError::UnsupportedFormat(src.to_path_buf()))?;
         let file_name = src
             .file_name()
             .and_then(|s| s.to_str())
@@ -88,6 +110,7 @@ impl WallpaperLibrary {
         Ok(LibraryEntry {
             name: file_name.to_string(),
             path: dest,
+            kind,
             size_bytes,
         })
     }
@@ -98,7 +121,7 @@ impl WallpaperLibrary {
         Ok(())
     }
 
-    /// Resolve a user input that may be a direct file path or a library entry name (with or without `.gif`).
+    /// Resolve a user input that may be a direct file path or a library entry name (with or without extension).
     pub fn resolve(&self, query: &str) -> Result<PathBuf, LibraryError> {
         let direct = PathBuf::from(query);
         if direct.exists() && direct.is_file() {
@@ -110,18 +133,32 @@ impl WallpaperLibrary {
             return Ok(candidate);
         }
 
-        let with_ext = self.root.join(format!("{query}.gif"));
-        if with_ext.exists() && with_ext.is_file() {
-            return Ok(with_ext);
+        for ext in std::iter::once("gif").chain(SUPPORTED_VIDEO_EXTENSIONS.iter().copied()) {
+            let with_ext = self.root.join(format!("{query}.{ext}"));
+            if with_ext.exists() && with_ext.is_file() {
+                return Ok(with_ext);
+            }
         }
 
         Err(LibraryError::NotFound(query.to_string()))
     }
 }
 
+pub fn detect_media_kind(path: &Path) -> Option<MediaKind> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if ext == "gif" {
+        Some(MediaKind::Gif)
+    } else if SUPPORTED_VIDEO_EXTENSIONS.contains(&ext.as_str()) {
+        Some(MediaKind::Video)
+    } else {
+        None
+    }
+}
+
+pub fn is_supported_media_path(path: &Path) -> bool {
+    detect_media_kind(path).is_some()
+}
+
 pub fn is_gif_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("gif"))
-        .unwrap_or(false)
+    detect_media_kind(path) == Some(MediaKind::Gif)
 }

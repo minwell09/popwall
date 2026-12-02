@@ -38,11 +38,14 @@ pub struct DaemonStatus {
     pub paused: bool,
     pub paused_on_battery: bool,
     pub backend: String,
+    pub media_kind: String,
     pub current_wallpaper: Option<PathBuf>,
     pub scale_mode: ScaleMode,
     pub speed: f32,
     pub max_fps: u32,
     pub frame_count: usize,
+    /// Approximate frame-cache memory in bytes (LZ4-compressed for GIF, single-frame buffer for Video).
+    pub cache_bytes: u64,
     pub outputs: Vec<String>,
 }
 

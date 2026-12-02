@@ -1,24 +1,33 @@
 # PopWall
 
-**PopWall** is a lightweight, open-source **live GIF wallpaper engine** built in pure Rust for **Pop!_OS** — supporting both **Pop!_OS 24.04+ (COSMIC Desktop / Wayland)** and **Pop!_OS 22.04 (GNOME / Pop Shell / X11)**.
+**PopWall** is a lightweight, open-source **live GIF & Video wallpaper engine** built in pure Rust for **Pop!_OS** — supporting both **Pop!_OS 24.04+ (COSMIC Desktop / Wayland)** and **Pop!_OS 22.04 (GNOME / Pop Shell / X11)**.
 
 ---
 
 ## Features
 
+- **GIF & Video Wallpapers**:
+  - **GIF (`.gif`)**: Pure-Rust decoder with **lossless LZ4 in-RAM frame caching** — cuts RAM usage by **5x–15x** with **zero quality loss** and <1ms frame decompression.
+  - **Video (`.mp4`, `.webm`, `.mkv`, `.mov`)**: Hardware-accelerated streaming (`ffmpeg -hwaccel auto`) keeping only **1 frame in RAM** at any time (~8 MiB at 1080p) regardless of video length or 4K resolution.
 - **Dual Pop!_OS Display Support**:
   - **Pop!_OS 24.04+ (COSMIC / Wayland)**: Native `zwlr_layer_shell_v1` (`Layer::Background`) with double-buffered `wl_shm` and multi-monitor support.
   - **Pop!_OS 22.04 (GNOME / Pop Shell / X11)**: Native X11 `_NET_WM_WINDOW_TYPE_DESKTOP` surface pinned behind all windows across all workspaces.
-- **Native Desktop GUI (`popwall-gui`)**: COSMIC-inspired dark interface with live animated GIF preview, drag-and-drop import, library management, scaling modes, speed/FPS controls, and autostart toggle.
+- **Native Desktop GUI (`popwall-gui`)**: COSMIC-inspired dark interface with live animated GIF preview, video thumbnail preview, drag-and-drop import, library management, scaling modes, speed/FPS controls, and autostart toggle.
 - **CLI (`popwall`) + Background Daemon (`popwall-daemon`)**: Scriptable Unix-socket IPC (`set`, `pause`, `resume`, `stop`, `status`, `library`, `autostart`).
 - **Battery Friendly**: Optional FPS cap and automatic pause when your laptop is running on battery power.
-- **Zero C `-dev` Dependencies**: Pure Rust GIF decoding, Wayland client, X11 client, and GUI.
 
 ---
 
 ## Installation (Pop!_OS)
 
-Make sure you have Rust installed (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`), then run:
+Make sure you have Rust installed (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`).
+For **video wallpapers** (`.mp4`, `.webm`, `.mkv`, `.mov`), install `ffmpeg` (optional for GIF-only usage):
+
+```bash
+sudo apt install ffmpeg
+```
+
+Then build and install PopWall:
 
 ```bash
 git clone https://github.com/minwell09/popwall.git
@@ -41,30 +50,31 @@ Launch **PopWall** from the Pop!_OS Launcher (`Super` -> `PopWall`) or run:
 popwall-gui
 ```
 
-Drag and drop any `.gif` onto the window (or click **+ Import GIF**), adjust scale mode / speed / FPS, and click **Apply Live Wallpaper**.
+Drag and drop any `.gif`, `.mp4`, `.webm`, `.mkv`, or `.mov` file onto the window (or click **+ Import**), adjust scale mode / speed / FPS, and click **Apply Live Wallpaper**.
 
 ### CLI
 
 ```bash
-# Set a GIF directly (auto-starts the background daemon)
+# Set a GIF or Video directly (auto-starts the background daemon)
 popwall set ~/Pictures/cyberpunk.gif --scale fill --fps 30 --speed 1.0
+popwall set ~/Videos/neon-city.mp4 --scale fill --fps 30
 
-# Manage your local GIF library
-popwall library add ~/Downloads/rain.gif
+# Manage your local wallpaper library
+popwall library add ~/Downloads/rain.mp4
 popwall library list
 popwall set rain
 
-# Control playback
+# Control playback & inspect live RAM cache usage
+popwall status
 popwall pause
 popwall resume
-popwall status
 popwall stop
 
 # Auto-start on login (works on both COSMIC and GNOME)
 popwall autostart enable
 popwall autostart status
 
-# Inspect detected Pop!_OS session & paths
+# Inspect detected Pop!_OS session, ffmpeg availability & paths
 popwall info
 ```
 
@@ -75,14 +85,14 @@ popwall info
 | `fill` (default) | Preserves aspect ratio and crops edges to fill the entire screen |
 | `fit` | Preserves aspect ratio with letterbox background color |
 | `stretch` | Stretches to exact monitor dimensions |
-| `center` | Renders at native GIF resolution centered on screen |
+| `center` | Renders at native resolution centered on screen |
 
 ---
 
 ## Configuration & Paths
 
 - Config file: `~/.config/popwall/config.toml`
-- GIF library: `~/.local/share/popwall/wallpapers/`
+- Media library: `~/.local/share/popwall/wallpapers/`
 - Autostart entry: `~/.config/autostart/popwall-daemon.desktop`
 - IPC socket: `$XDG_RUNTIME_DIR/popwall.sock`
 

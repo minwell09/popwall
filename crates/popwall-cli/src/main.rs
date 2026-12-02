@@ -5,6 +5,7 @@ use popwall_core::config::{Config, ScaleMode};
 use popwall_core::ipc::{default_socket_path, send_command, DaemonCommand, DaemonResponse};
 use popwall_core::library::WallpaperLibrary;
 use popwall_core::session::SessionInfo;
+use popwall_core::video_engine::ffmpeg_available;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -14,7 +15,7 @@ use std::time::Duration;
 #[command(
     name = "popwall",
     version,
-    about = "PopWall — Open-source live GIF wallpaper manager for Pop!_OS (COSMIC & GNOME)"
+    about = "PopWall — Open-source live GIF & Video wallpaper manager for Pop!_OS (COSMIC & GNOME)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -141,16 +142,18 @@ fn print_response(resp: DaemonResponse) -> Result<()> {
                     "playing"
                 }
             );
+            println!("Engine:   {}", status.media_kind);
             println!(
-                "GIF:      {}",
+                "Media:    {}",
                 status
                     .current_wallpaper
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "(none)".to_string())
             );
+            let cache_mib = status.cache_bytes as f64 / (1024.0 * 1024.0);
             println!(
-                "Playback: mode={}, speed={:.2}x, max_fps={}, frames={}",
-                status.scale_mode, status.speed, status.max_fps, status.frame_count
+                "Playback: mode={}, speed={:.2}x, max_fps={}, frames={}, cache={:.2} MiB",
+                status.scale_mode, status.speed, status.max_fps, status.frame_count, cache_mib
             );
             println!("Outputs:  {}", status.outputs.join(", "));
             Ok(())
@@ -212,7 +215,7 @@ fn main() -> Result<()> {
                         println!("Wallpapers in {}:", lib.root().display());
                         for e in entries {
                             let kb = e.size_bytes as f64 / 1024.0;
-                            println!("  - {:<32} ({:.1} KiB)", e.name, kb);
+                            println!("  - [{:<5}] {:<32} ({:.1} KiB)", e.kind, e.name, kb);
                         }
                     }
                 }
@@ -275,6 +278,14 @@ fn main() -> Result<()> {
             println!("OS:          {}", session.os_pretty_name);
             println!("Desktop:     {}", session.desktop);
             println!("Display:     {}", session.display_server);
+            println!(
+                "Video/FFmpeg:{}",
+                if ffmpeg_available() {
+                    " available (.mp4, .webm, .mkv, .mov)"
+                } else {
+                    " not installed (install with: sudo apt install ffmpeg)"
+                }
+            );
             println!("On Battery:  {}", session.on_battery);
             println!("Config:      {}", Config::config_path().display());
             println!("Library:     {}", WallpaperLibrary::default_dir().display());

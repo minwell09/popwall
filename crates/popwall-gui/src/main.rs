@@ -3,8 +3,11 @@ use popwall_core::autostart;
 use popwall_core::config::{Config, ScaleMode};
 use popwall_core::gif_engine::{effective_delay, GifAnimation};
 use popwall_core::ipc::{send_command, DaemonCommand, DaemonResponse, DaemonStatus};
-use popwall_core::library::{is_gif_path, LibraryEntry, WallpaperLibrary};
+use popwall_core::library::{
+    detect_media_kind, is_supported_media_path, LibraryEntry, MediaKind, WallpaperLibrary,
+};
 use popwall_core::session::SessionInfo;
+use popwall_core::video_engine::extract_video_thumbnail;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -15,6 +18,7 @@ const POP_ORANGE: egui::Color32 = egui::Color32::from_rgb(250, 164, 26);
 
 struct PreviewState {
     path: PathBuf,
+    kind: MediaKind,
     textures: Vec<(egui::TextureHandle, Duration)>,
     width: u32,
     height: u32,
@@ -99,40 +103,74 @@ impl PopWallApp {
     }
 
     fn load_preview(&mut self, ctx: &egui::Context, path: &Path) {
-        match GifAnimation::from_file(path) {
-            Ok(anim) => {
-                let mut textures = Vec::with_capacity(anim.frames.len());
-                for (i, frame) in anim.frames.iter().enumerate() {
-                    let img = egui::ColorImage::from_rgba_unmultiplied(
-                        [frame.width as usize, frame.height as usize],
-                        &frame.rgba,
-                    );
+        match detect_media_kind(path) {
+            Some(MediaKind::Gif) => match GifAnimation::from_file(path) {
+                Ok(anim) => {
+                    let mut textures = Vec::with_capacity(anim.frames.len());
+                    for (i, frame) in anim.frames.iter().enumerate() {
+                        let img = egui::ColorImage::from_rgba_unmultiplied(
+                            [frame.width as usize, frame.height as usize],
+                            &frame.rgba,
+                        );
+                        let handle = ctx.load_texture(
+                            format!("preview-{}-{i}", path.display()),
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        textures.push((handle, frame.delay));
+                    }
+                    self.preview = Some(PreviewState {
+                        path: path.to_path_buf(),
+                        kind: MediaKind::Gif,
+                        textures,
+                        width: anim.width,
+                        height: anim.height,
+                        frame_idx: 0,
+                        next_tick: Instant::now(),
+                    });
+                }
+                Err(err) => {
+                    self.preview = None;
+                    self.set_notice(format!("Could not decode GIF: {err}"), true);
+                }
+            },
+            Some(MediaKind::Video) => match extract_video_thumbnail(path, 960) {
+                Ok((w, h, rgba)) => {
+                    let img =
+                        egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
                     let handle = ctx.load_texture(
-                        format!("preview-{}-{i}", path.display()),
+                        format!("preview-video-{}", path.display()),
                         img,
                         egui::TextureOptions::LINEAR,
                     );
-                    textures.push((handle, frame.delay));
+                    self.preview = Some(PreviewState {
+                        path: path.to_path_buf(),
+                        kind: MediaKind::Video,
+                        textures: vec![(handle, Duration::from_secs(1))],
+                        width: w,
+                        height: h,
+                        frame_idx: 0,
+                        next_tick: Instant::now(),
+                    });
                 }
-                self.preview = Some(PreviewState {
-                    path: path.to_path_buf(),
-                    textures,
-                    width: anim.width,
-                    height: anim.height,
-                    frame_idx: 0,
-                    next_tick: Instant::now(),
-                });
-            }
-            Err(err) => {
+                Err(err) => {
+                    self.preview = None;
+                    self.set_notice(format!("Video preview unavailable: {err}"), true);
+                }
+            },
+            None => {
                 self.preview = None;
-                self.set_notice(format!("Could not decode GIF: {err}"), true);
+                self.set_notice("Unsupported media file format.", true);
             }
         }
     }
 
-    fn import_gif_path(&mut self, ctx: &egui::Context, path: &Path) {
-        if !is_gif_path(path) {
-            self.set_notice("Please select a .gif file.", true);
+    fn import_media_path(&mut self, ctx: &egui::Context, path: &Path) {
+        if !is_supported_media_path(path) {
+            self.set_notice(
+                "Please select a .gif, .mp4, .webm, .mkv, or .mov file.",
+                true,
+            );
             return;
         }
         if let Some(lib) = &self.library {
@@ -154,8 +192,8 @@ impl PopWallApp {
         let output = Command::new("zenity")
             .args([
                 "--file-selection",
-                "--title=Select a GIF Wallpaper",
-                "--file-filter=GIF Images (*.gif) | *.gif *.GIF",
+                "--title=Select a GIF or Video Wallpaper",
+                "--file-filter=Live Wallpapers (*.gif, *.mp4, *.webm, *.mkv, *.mov) | *.gif *.GIF *.mp4 *.MP4 *.webm *.WEBM *.mkv *.MKV *.mov *.MOV",
             ])
             .output();
 
@@ -163,7 +201,7 @@ impl PopWallApp {
             Ok(out) if out.status.success() => {
                 let path_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if !path_str.is_empty() {
-                    self.import_gif_path(ctx, Path::new(&path_str));
+                    self.import_media_path(ctx, Path::new(&path_str));
                 }
             }
             Ok(_) => {
@@ -171,7 +209,7 @@ impl PopWallApp {
             }
             Err(_) => {
                 self.set_notice(
-                    "File dialog (zenity) not available. Drag & drop a .gif onto the window or paste a path below.",
+                    "File dialog (zenity) not available. Drag & drop a .gif/.mp4/.webm onto the window or paste a path below.",
                     true,
                 );
             }
@@ -257,7 +295,7 @@ impl eframe::App for PopWallApp {
                 .collect()
         });
         for path in dropped {
-            self.import_gif_path(ctx, &path);
+            self.import_media_path(ctx, &path);
         }
 
         // Poll daemon status every 2 seconds
@@ -265,9 +303,9 @@ impl eframe::App for PopWallApp {
             self.refresh_daemon_status();
         }
 
-        // Advance animated preview frame
+        // Advance animated preview frame (GIFs)
         if let Some(preview) = self.preview.as_mut() {
-            if !preview.textures.is_empty() {
+            if preview.textures.len() > 1 {
                 let now = Instant::now();
                 if now >= preview.next_tick {
                     preview.frame_idx = (preview.frame_idx + 1) % preview.textures.len();
@@ -285,7 +323,7 @@ impl eframe::App for PopWallApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.heading(egui::RichText::new("PopWall").color(POP_TEAL).strong());
-                ui.label("Live GIF Wallpaper for Pop!_OS");
+                ui.label("Live GIF & Video Wallpaper for Pop!_OS");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (badge, color) = match &self.daemon_status {
                         Some(s) if s.paused || s.paused_on_battery => {
@@ -326,9 +364,9 @@ impl eframe::App for PopWallApp {
             .show(ctx, |ui| {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.heading("GIF Library");
+                    ui.heading("Library");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("+ Import GIF").clicked() {
+                        if ui.button("+ Import").clicked() {
                             self.pick_file_with_zenity(ctx);
                         }
                     });
@@ -339,14 +377,14 @@ impl eframe::App for PopWallApp {
                 ui.horizontal(|ui| {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.manual_path_input)
-                            .hint_text("Paste /path/to/file.gif..."),
+                            .hint_text("Paste /path/to/.gif or .mp4..."),
                     );
                     if ui.button("Add").clicked()
                         || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                     {
                         let p = PathBuf::from(self.manual_path_input.trim());
                         if !p.as_os_str().is_empty() {
-                            self.import_gif_path(ctx, &p);
+                            self.import_media_path(ctx, &p);
                             self.manual_path_input.clear();
                         }
                     }
@@ -359,8 +397,8 @@ impl eframe::App for PopWallApp {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if self.entries.is_empty() {
                         ui.add_space(16.0);
-                        ui.label("No GIFs in library yet.");
-                        ui.label("Click '+ Import GIF' or drag & drop any .gif file here.");
+                        ui.label("No wallpapers in library yet.");
+                        ui.label("Click '+ Import' or drag & drop any .gif, .mp4, .webm, or .mkv file here.");
                     } else {
                         for entry in &self.entries {
                             let is_selected = self
@@ -369,8 +407,12 @@ impl eframe::App for PopWallApp {
                                 .map(|p| p == &entry.path)
                                 .unwrap_or(false);
                             ui.horizontal(|ui| {
+                                let tag = match entry.kind {
+                                    MediaKind::Gif => "GIF",
+                                    MediaKind::Video => "VID",
+                                };
                                 let label = format!(
-                                    "{} ({:.0} KB)",
+                                    "[{tag}] {} ({:.0} KB)",
                                     entry.name,
                                     entry.size_bytes as f64 / 1024.0
                                 );
@@ -442,13 +484,22 @@ impl eframe::App for PopWallApp {
 
             if let Some(preview) = &self.preview {
                 ui.add_space(4.0);
-                ui.small(format!(
-                    "{} — {}x{}, {} frames",
-                    preview.path.display(),
-                    preview.width,
-                    preview.height,
-                    preview.textures.len()
-                ));
+                let detail = match preview.kind {
+                    MediaKind::Gif => format!(
+                        "[GIF] {} — {}x{}, {} frames (lossless LZ4 cache)",
+                        preview.path.display(),
+                        preview.width,
+                        preview.height,
+                        preview.textures.len()
+                    ),
+                    MediaKind::Video => format!(
+                        "[VIDEO] {} — preview {}x{} (hardware-accelerated ffmpeg stream)",
+                        preview.path.display(),
+                        preview.width,
+                        preview.height
+                    ),
+                };
+                ui.small(detail);
             }
 
             ui.add_space(10.0);

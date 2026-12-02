@@ -1,12 +1,14 @@
 mod backend;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use backend::{create_backend, WallpaperBackend};
 use clap::Parser;
 use popwall_core::config::Config;
 use popwall_core::gif_engine::{effective_delay, GifAnimation, RenderedFrame};
 use popwall_core::ipc::{default_socket_path, DaemonCommand, DaemonResponse, DaemonStatus};
+use popwall_core::library::{detect_media_kind, MediaKind};
 use popwall_core::session::is_on_battery;
+use popwall_core::video_engine::VideoStream;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -21,14 +23,14 @@ use tracing::{error, info, warn};
 #[derive(Debug, Parser)]
 #[command(
     name = "popwall-daemon",
-    about = "PopWall live GIF wallpaper daemon for Pop!_OS"
+    about = "PopWall live GIF & Video wallpaper daemon for Pop!_OS"
 )]
 struct Args {
     /// Override display backend (auto, wayland, x11, headless)
     #[arg(long)]
     backend: Option<String>,
 
-    /// Initial GIF wallpaper to display on startup (overrides saved config)
+    /// Initial GIF or Video wallpaper to display on startup (overrides saved config)
     #[arg(long)]
     wallpaper: Option<PathBuf>,
 }
@@ -38,18 +40,68 @@ struct IpcRequest {
     reply_tx: Sender<DaemonResponse>,
 }
 
-struct LoadedWallpaper {
-    path: PathBuf,
-    /// Per-output pre-scaled frames: `frames_per_output[output_idx][frame_idx]`.
-    frames_per_output: Vec<Vec<RenderedFrame>>,
-    frame_count: usize,
+enum ActiveMedia {
+    Gif {
+        path: PathBuf,
+        /// Per-output lossless LZ4-compressed frames: `frames_per_output[output_idx][frame_idx]`.
+        frames_per_output: Vec<Vec<RenderedFrame>>,
+        frame_count: usize,
+        cache_bytes: u64,
+    },
+    Video {
+        path: PathBuf,
+        /// One streaming ffmpeg pipeline per connected monitor (1 frame in RAM at a time).
+        streams: Vec<VideoStream>,
+        frame_delay: Duration,
+        cache_bytes: u64,
+    },
 }
 
-fn load_wallpaper(
-    path: &Path,
-    backend: &dyn WallpaperBackend,
-    cfg: &Config,
-) -> Result<LoadedWallpaper> {
+impl ActiveMedia {
+    fn path(&self) -> &Path {
+        match self {
+            ActiveMedia::Gif { path, .. } | ActiveMedia::Video { path, .. } => path,
+        }
+    }
+
+    fn kind_label(&self) -> &'static str {
+        match self {
+            ActiveMedia::Gif { .. } => "gif (lz4-lossless)",
+            ActiveMedia::Video { .. } => "video (ffmpeg-stream)",
+        }
+    }
+
+    fn frame_count(&self) -> usize {
+        match self {
+            ActiveMedia::Gif { frame_count, .. } => *frame_count,
+            ActiveMedia::Video { .. } => 0,
+        }
+    }
+
+    fn cache_bytes(&self) -> u64 {
+        match self {
+            ActiveMedia::Gif { cache_bytes, .. } | ActiveMedia::Video { cache_bytes, .. } => {
+                *cache_bytes
+            }
+        }
+    }
+}
+
+fn load_media(path: &Path, backend: &dyn WallpaperBackend, cfg: &Config) -> Result<ActiveMedia> {
+    let kind = detect_media_kind(path).with_context(|| {
+        format!(
+            "unsupported wallpaper format: {} (expected .gif, .mp4, .webm, .mkv, .mov)",
+            path.display()
+        )
+    })?;
+
+    match kind {
+        MediaKind::Gif => load_gif(path, backend, cfg),
+        MediaKind::Video => load_video(path, backend, cfg),
+    }
+}
+
+fn load_gif(path: &Path, backend: &dyn WallpaperBackend, cfg: &Config) -> Result<ActiveMedia> {
     info!("Loading GIF wallpaper: {}", path.display());
     let anim = GifAnimation::from_file(path)
         .with_context(|| format!("failed to decode GIF {}", path.display()))?;
@@ -64,20 +116,73 @@ fn load_wallpaper(
 
     let outputs = backend.outputs();
     let mut frames_per_output = Vec::with_capacity(outputs.len());
+    let mut cache_bytes: u64 = 0;
+
     for out in &outputs {
         info!(
-            "Pre-scaling {} frames for {} ({}x{}, mode={})",
+            "Pre-scaling & LZ4-compressing {} frames for {} ({}x{}, mode={})",
             meta.frame_count, out.name, out.width, out.height, cfg.scale_mode
         );
         let frames =
             anim.render_for_target(out.width, out.height, cfg.scale_mode, cfg.background_color);
+        let compressed_sum: u64 = frames.iter().map(|f| f.compressed_bytes() as u64).sum();
+        let raw_sum = (out.width as u64) * (out.height as u64) * 4 * (meta.frame_count as u64);
+        info!(
+            "Lossless LZ4 cache for {}: {:.2} MiB (down from {:.2} MiB raw)",
+            out.name,
+            compressed_sum as f64 / (1024.0 * 1024.0),
+            raw_sum as f64 / (1024.0 * 1024.0)
+        );
+        cache_bytes += compressed_sum;
         frames_per_output.push(frames);
     }
 
-    Ok(LoadedWallpaper {
+    Ok(ActiveMedia::Gif {
         path: path.to_path_buf(),
         frames_per_output,
         frame_count: meta.frame_count,
+        cache_bytes,
+    })
+}
+
+fn load_video(path: &Path, backend: &dyn WallpaperBackend, cfg: &Config) -> Result<ActiveMedia> {
+    info!("Starting streaming video wallpaper: {}", path.display());
+    let outputs = backend.outputs();
+    if outputs.is_empty() {
+        bail!("no display outputs available");
+    }
+
+    let mut streams = Vec::with_capacity(outputs.len());
+    let mut cache_bytes: u64 = 0;
+    let mut frame_delay = Duration::from_millis(33);
+
+    for out in &outputs {
+        let stream = VideoStream::spawn(
+            path,
+            out.width,
+            out.height,
+            cfg.scale_mode,
+            cfg.background_color,
+            cfg.speed,
+            cfg.max_fps,
+        )
+        .with_context(|| format!("failed to start video stream for {}", path.display()))?;
+        frame_delay = stream.frame_delay;
+        cache_bytes += (stream.width as u64) * (stream.height as u64) * 4;
+        streams.push(stream);
+    }
+
+    info!(
+        "Streaming video on {} output(s) (single-frame buffer: {:.2} MiB)",
+        streams.len(),
+        cache_bytes as f64 / (1024.0 * 1024.0)
+    );
+
+    Ok(ActiveMedia::Video {
+        path: path.to_path_buf(),
+        streams,
+        frame_delay,
+        cache_bytes,
     })
 }
 
@@ -86,9 +191,8 @@ fn spawn_ipc_server(
     running: Arc<AtomicBool>,
 ) -> Result<Receiver<IpcRequest>> {
     if socket_path.exists() {
-        // Check if another daemon is actively listening on this socket.
         if UnixStream::connect(&socket_path).is_ok() {
-            anyhow::bail!(
+            bail!(
                 "another popwall-daemon is already running on {}",
                 socket_path.display()
             );
@@ -145,7 +249,7 @@ fn handle_client(mut stream: UnixStream, req_tx: Sender<IpcRequest>) {
             let (reply_tx, reply_rx) = mpsc::channel();
             if req_tx.send(IpcRequest { command, reply_tx }).is_ok() {
                 reply_rx
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(Duration::from_secs(10))
                     .unwrap_or_else(|_| DaemonResponse::Error {
                         message: "daemon timed out processing command".to_string(),
                     })
@@ -201,10 +305,10 @@ fn main() -> Result<()> {
     let ipc_rx = spawn_ipc_server(socket_path.clone(), Arc::clone(&running))?;
     info!("IPC socket listening at {}", socket_path.display());
 
-    let mut active: Option<LoadedWallpaper> = None;
+    let mut active: Option<ActiveMedia> = None;
     if let Some(path) = cfg.current_wallpaper.clone() {
         if path.exists() {
-            match load_wallpaper(&path, backend.as_ref(), &cfg) {
+            match load_media(&path, backend.as_ref(), &cfg) {
                 Ok(loaded) => active = Some(loaded),
                 Err(err) => error!("Failed to load saved wallpaper: {err:#}"),
             }
@@ -218,6 +322,8 @@ fn main() -> Result<()> {
     let mut next_frame_at = Instant::now();
     let mut last_battery_check = Instant::now() - Duration::from_secs(10);
     let mut on_battery = false;
+    // Single reusable scratch buffer for LZ4 GIF decompression or Video frame reads.
+    let mut scratch_buf: Vec<u8> = Vec::new();
 
     while running.load(Ordering::Relaxed) {
         // 1. Handle IPC commands
@@ -240,9 +346,11 @@ fn main() -> Result<()> {
                     }
                     cfg.sanitize();
 
-                    match load_wallpaper(&path, backend.as_ref(), &cfg) {
+                    // Drop previous active media first (cleanly terminates any previous ffmpeg child)
+                    active = None;
+                    match load_media(&path, backend.as_ref(), &cfg) {
                         Ok(loaded) => {
-                            cfg.current_wallpaper = Some(loaded.path.clone());
+                            cfg.current_wallpaper = Some(loaded.path().to_path_buf());
                             let _ = cfg.save();
                             active = Some(loaded);
                             frame_idx = 0;
@@ -280,7 +388,8 @@ fn main() -> Result<()> {
                     Ok(new_cfg) => {
                         cfg = new_cfg;
                         if let Some(path) = cfg.current_wallpaper.clone() {
-                            if let Ok(loaded) = load_wallpaper(&path, backend.as_ref(), &cfg) {
+                            active = None;
+                            if let Ok(loaded) = load_media(&path, backend.as_ref(), &cfg) {
                                 active = Some(loaded);
                                 frame_idx = 0;
                                 next_frame_at = Instant::now();
@@ -306,11 +415,16 @@ fn main() -> Result<()> {
                             paused,
                             paused_on_battery: cfg.pause_on_battery && on_battery,
                             backend: backend.name().to_string(),
-                            current_wallpaper: active.as_ref().map(|a| a.path.clone()),
+                            media_kind: active
+                                .as_ref()
+                                .map(|a| a.kind_label().to_string())
+                                .unwrap_or_else(|| "none".to_string()),
+                            current_wallpaper: active.as_ref().map(|a| a.path().to_path_buf()),
                             scale_mode: cfg.scale_mode,
                             speed: cfg.speed,
                             max_fps: cfg.max_fps,
-                            frame_count: active.as_ref().map(|a| a.frame_count).unwrap_or(0),
+                            frame_count: active.as_ref().map(|a| a.frame_count()).unwrap_or(0),
+                            cache_bytes: active.as_ref().map(|a| a.cache_bytes()).unwrap_or(0),
                             outputs,
                         },
                     }
@@ -331,23 +445,62 @@ fn main() -> Result<()> {
         }
         let battery_paused = cfg.pause_on_battery && on_battery;
 
-        // 4. Present next animation frame when due
+        // 4. Present next frame when due
         let now = Instant::now();
-        if let Some(wp) = active.as_ref() {
-            if !paused && !battery_paused && now >= next_frame_at && wp.frame_count > 0 {
-                let mut delay = Duration::from_millis(100);
-                for (out_idx, out_frames) in wp.frames_per_output.iter().enumerate() {
-                    if let Some(frame) = out_frames.get(frame_idx % out_frames.len()) {
-                        delay = effective_delay(frame.delay, cfg.speed, cfg.max_fps);
-                        if let Err(err) =
-                            backend.present_frame(out_idx, &frame.bgrx, frame.width, frame.height)
-                        {
-                            warn!("Failed to present frame on output {out_idx}: {err:#}");
+        if !paused && !battery_paused && now >= next_frame_at {
+            match active.as_mut() {
+                Some(ActiveMedia::Gif {
+                    frames_per_output,
+                    frame_count,
+                    ..
+                }) if *frame_count > 0 => {
+                    let mut delay = Duration::from_millis(100);
+                    for (out_idx, out_frames) in frames_per_output.iter().enumerate() {
+                        if let Some(frame) = out_frames.get(frame_idx % out_frames.len()) {
+                            delay = effective_delay(frame.delay, cfg.speed, cfg.max_fps);
+                            match frame.decompress_into(&mut scratch_buf) {
+                                Ok(()) => {
+                                    if let Err(err) = backend.present_frame(
+                                        out_idx,
+                                        &scratch_buf,
+                                        frame.width,
+                                        frame.height,
+                                    ) {
+                                        warn!("Failed to present GIF frame on output {out_idx}: {err:#}");
+                                    }
+                                }
+                                Err(err) => warn!("{err}"),
+                            }
                         }
                     }
+                    frame_idx = (frame_idx + 1) % *frame_count;
+                    next_frame_at = now + delay;
                 }
-                frame_idx = (frame_idx + 1) % wp.frame_count;
-                next_frame_at = now + delay;
+                Some(ActiveMedia::Video {
+                    streams,
+                    frame_delay,
+                    ..
+                }) => {
+                    for (out_idx, stream) in streams.iter_mut().enumerate() {
+                        match stream.read_next_frame(&mut scratch_buf) {
+                            Ok(()) => {
+                                if let Err(err) = backend.present_frame(
+                                    out_idx,
+                                    &scratch_buf,
+                                    stream.width,
+                                    stream.height,
+                                ) {
+                                    warn!("Failed to present video frame on output {out_idx}: {err:#}");
+                                }
+                            }
+                            Err(err) => {
+                                warn!("Video stream read error on output {out_idx}: {err}");
+                            }
+                        }
+                    }
+                    next_frame_at = now + *frame_delay;
+                }
+                _ => {}
             }
         }
 
@@ -355,7 +508,7 @@ fn main() -> Result<()> {
         let sleep_dur = if active.is_some() && !paused && !battery_paused {
             next_frame_at
                 .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(20))
+                .min(Duration::from_millis(16))
         } else {
             Duration::from_millis(40)
         };
@@ -364,6 +517,7 @@ fn main() -> Result<()> {
         }
     }
 
+    drop(active);
     let _ = fs::remove_file(&socket_path);
     info!("PopWall daemon exited cleanly.");
     Ok(())

@@ -13,3 +13,4 @@ toml.workspace = true
 dirs.workspace = true
 thiserror.workspace = true
 image.workspace = true
+lz4_flex.workspace = true
