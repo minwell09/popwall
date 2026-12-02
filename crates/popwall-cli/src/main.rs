@@ -138,6 +138,8 @@ fn print_response(resp: DaemonResponse) -> Result<()> {
                     "paused"
                 } else if status.paused_on_battery {
                     "paused (on battery)"
+                } else if status.paused_when_occluded {
+                    "paused (desktop covered)"
                 } else {
                     "playing"
                 }

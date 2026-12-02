@@ -5,8 +5,8 @@ use backend::{create_backend, OutputInfo, WallpaperBackend};
 use clap::Parser;
 use popwall_core::config::Config;
 use popwall_core::gif_engine::{
-    effective_delay, render_gif_file_for_targets, GifLoadResult, GifStream, RenderedFrame,
-    DEFAULT_GIF_CACHE_BUDGET_BYTES,
+    effective_delay, render_gif_file_for_targets, rgba_to_bgrx_into, GifLoadResult, GifStream,
+    RenderedFrame, DEFAULT_GIF_CACHE_BUDGET_BYTES,
 };
 use popwall_core::ipc::{default_socket_path, DaemonCommand, DaemonResponse, DaemonStatus};
 use popwall_core::library::{detect_media_kind, MediaKind};
@@ -229,7 +229,9 @@ fn load_video(path: &Path, backend: &dyn WallpaperBackend, cfg: &Config) -> Resu
         .map(|&(w, h)| (w as u64) * (h as u64) * 4)
         .max()
         .unwrap_or(0);
-    let cache_bytes = if unique_res.len() == 1 && unique_res[0] == (stream.width, stream.height) {
+    let cache_bytes = if backend.supports_hardware_scaling()
+        || (unique_res.len() == 1 && unique_res[0] == (stream.width, stream.height))
+    {
         decode_bytes
     } else {
         decode_bytes + present_bytes
@@ -285,7 +287,7 @@ fn spawn_ipc_server(
                     handle_client(stream, req_tx);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(25));
+                    thread::sleep(Duration::from_millis(50));
                 }
                 Err(e) => {
                     warn!("IPC accept error: {e}");
@@ -389,6 +391,7 @@ fn main() -> Result<()> {
     let mut next_frame_at = Instant::now();
     let mut last_battery_check = Instant::now() - Duration::from_secs(10);
     let mut on_battery = false;
+    let mut occluded = false;
     // Reusable scratch buffers for zero-alloc LZ4 decompression, GIF scaling, or Video frame reads.
     let mut scratch_buf: Vec<u8> = Vec::new();
     let mut video_decode_buf: Vec<u8> = Vec::new();
@@ -491,6 +494,7 @@ fn main() -> Result<()> {
                             running: true,
                             paused,
                             paused_on_battery: cfg.pause_on_battery && on_battery,
+                            paused_when_occluded: cfg.pause_when_occluded && occluded,
                             backend: backend.name().to_string(),
                             media_kind: active
                                 .as_ref()
@@ -515,16 +519,21 @@ fn main() -> Result<()> {
             warn!("Backend event poll error: {err:#}");
         }
 
-        // 3. Periodically check battery power state
+        // 3. Periodically check battery power state & desktop occlusion
         if last_battery_check.elapsed() >= Duration::from_secs(5) {
             on_battery = is_on_battery();
             last_battery_check = Instant::now();
         }
         let battery_paused = cfg.pause_on_battery && on_battery;
+        occluded = if cfg.pause_when_occluded && active.is_some() && !paused && !battery_paused {
+            backend.is_occluded()
+        } else {
+            false
+        };
 
         // 4. Present next frame when due
         let now = Instant::now();
-        if !paused && !battery_paused && now >= next_frame_at {
+        if !paused && !battery_paused && !occluded && now >= next_frame_at {
             match active.as_mut() {
                 Some(ActiveMedia::GifCached {
                     frames_per_res,
@@ -568,16 +577,39 @@ fn main() -> Result<()> {
                 }) => match stream.next_rgba_frame() {
                     Ok(rgba_frame) => {
                         let delay = effective_delay(rgba_frame.delay, cfg.speed, cfg.max_fps);
-                        for (res_idx, &(w, h)) in unique_res.iter().enumerate() {
-                            stream.scale_frame_into(&rgba_frame, w, h, &mut scratch_buf);
-                            for (out_idx, &mapped_res) in output_to_res.iter().enumerate() {
-                                if mapped_res == res_idx {
-                                    if let Err(err) =
-                                        backend.present_frame(out_idx, &scratch_buf, w, h)
-                                    {
-                                        warn!(
-                                            "Failed to present streamed GIF frame on output {out_idx}: {err:#}"
-                                        );
+                        if backend.supports_hardware_scaling() {
+                            // Fast path: convert native GIF frame to BGRX once and let the GPU scale it.
+                            rgba_to_bgrx_into(
+                                &rgba_frame.rgba,
+                                cfg.background_color,
+                                &mut scratch_buf,
+                            );
+                            for out_idx in 0..output_to_res.len() {
+                                if let Err(err) = backend.present_frame_scaled(
+                                    out_idx,
+                                    &scratch_buf,
+                                    rgba_frame.width,
+                                    rgba_frame.height,
+                                    cfg.scale_mode,
+                                    cfg.background_color,
+                                ) {
+                                    warn!(
+                                        "Failed to present streamed GIF frame on output {out_idx}: {err:#}"
+                                    );
+                                }
+                            }
+                        } else {
+                            for (res_idx, &(w, h)) in unique_res.iter().enumerate() {
+                                stream.scale_frame_into(&rgba_frame, w, h, &mut scratch_buf);
+                                for (out_idx, &mapped_res) in output_to_res.iter().enumerate() {
+                                    if mapped_res == res_idx {
+                                        if let Err(err) =
+                                            backend.present_frame(out_idx, &scratch_buf, w, h)
+                                        {
+                                            warn!(
+                                                "Failed to present streamed GIF frame on output {out_idx}: {err:#}"
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -599,31 +631,49 @@ fn main() -> Result<()> {
                     let mut had_error = false;
                     match stream.read_next_frame(&mut video_decode_buf) {
                         Ok(()) => {
-                            for (res_idx, &(w, h)) in unique_res.iter().enumerate() {
-                                let frame_slice: &[u8] = if w == stream.width && h == stream.height
-                                {
-                                    &video_decode_buf
-                                } else {
-                                    scale_bgrx_into(
+                            if backend.supports_hardware_scaling() {
+                                // Fast path: upload 1080p-capped video frame via MIT-SHM and scale on GPU.
+                                for out_idx in 0..output_to_res.len() {
+                                    if let Err(err) = backend.present_frame_scaled(
+                                        out_idx,
                                         &video_decode_buf,
                                         stream.width,
                                         stream.height,
-                                        w,
-                                        h,
                                         cfg.scale_mode,
                                         cfg.background_color,
-                                        &mut scratch_buf,
-                                    );
-                                    &scratch_buf
-                                };
-                                for (out_idx, &mapped_res) in output_to_res.iter().enumerate() {
-                                    if mapped_res == res_idx {
-                                        if let Err(err) =
-                                            backend.present_frame(out_idx, frame_slice, w, h)
-                                        {
-                                            warn!(
-                                                "Failed to present video frame on output {out_idx}: {err:#}"
+                                    ) {
+                                        warn!(
+                                            "Failed to present video frame on output {out_idx}: {err:#}"
+                                        );
+                                    }
+                                }
+                            } else {
+                                for (res_idx, &(w, h)) in unique_res.iter().enumerate() {
+                                    let frame_slice: &[u8] =
+                                        if w == stream.width && h == stream.height {
+                                            &video_decode_buf
+                                        } else {
+                                            scale_bgrx_into(
+                                                &video_decode_buf,
+                                                stream.width,
+                                                stream.height,
+                                                w,
+                                                h,
+                                                cfg.scale_mode,
+                                                cfg.background_color,
+                                                &mut scratch_buf,
                                             );
+                                            &scratch_buf
+                                        };
+                                    for (out_idx, &mapped_res) in output_to_res.iter().enumerate() {
+                                        if mapped_res == res_idx {
+                                            if let Err(err) =
+                                                backend.present_frame(out_idx, frame_slice, w, h)
+                                            {
+                                                warn!(
+                                                    "Failed to present video frame on output {out_idx}: {err:#}"
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -649,12 +699,12 @@ fn main() -> Result<()> {
         }
 
         // Sleep briefly to keep CPU usage ultra-low while staying responsive to IPC.
-        let sleep_dur = if active.is_some() && !paused && !battery_paused {
+        let sleep_dur = if active.is_some() && !paused && !battery_paused && !occluded {
             next_frame_at
                 .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(16))
+                .min(Duration::from_millis(50))
         } else {
-            Duration::from_millis(40)
+            Duration::from_millis(120)
         };
         if !sleep_dur.is_zero() {
             thread::sleep(sleep_dur);

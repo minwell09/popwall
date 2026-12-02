@@ -40,14 +40,14 @@ pub fn build_video_filter(
     let hex_bg = format!("0x{:02X}{:02X}{:02X}", bg_rgb[0], bg_rgb[1], bg_rgb[2]);
     let scale_filter = match scale_mode {
         ScaleMode::Fill => format!(
-            "scale={target_w}:{target_h}:force_original_aspect_ratio=increase,crop={target_w}:{target_h}"
+            "scale={target_w}:{target_h}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop={target_w}:{target_h}"
         ),
         ScaleMode::Fit => format!(
-            "scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color={hex_bg}"
+            "scale={target_w}:{target_h}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color={hex_bg}"
         ),
-        ScaleMode::Stretch => format!("scale={target_w}:{target_h}"),
+        ScaleMode::Stretch => format!("scale={target_w}:{target_h}:flags=fast_bilinear"),
         ScaleMode::Center => format!(
-            "scale='min({target_w},iw)':'min({target_h},ih)':force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color={hex_bg}"
+            "scale='min({target_w},iw)':'min({target_h},ih)':force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color={hex_bg}"
         ),
     };
 
@@ -161,19 +161,31 @@ pub fn scale_bgrx_into(
 
     let src_stride = src_w * 4;
     let dst_stride = dst_w * 4;
+    let mut prev_sy: Option<usize> = None;
+    let mut prev_dst_row_off: usize = 0;
+
     for dy in 0..rh {
         let sy = crop_y + (dy * crop_h) / rh;
-        let src_row_off = sy * src_stride;
         let dst_row_off = (oy + dy) * dst_stride + ox * 4;
+
+        // When upscaling, consecutive destination rows often map to the same source row;
+        // copying the previous destination row via memcpy avoids repeating the per-pixel loop.
+        if prev_sy == Some(sy) {
+            dst.copy_within(prev_dst_row_off..prev_dst_row_off + rw * 4, dst_row_off);
+            continue;
+        }
+
+        let src_row_off = sy * src_stride;
         if src_row_off + src_stride > src.len() {
             continue;
         }
         let src_row = &src[src_row_off..src_row_off + src_stride];
         let dst_row = &mut dst[dst_row_off..dst_row_off + rw * 4];
-        for (dx, &sx_off) in x_offsets.iter().enumerate() {
-            let d_off = dx * 4;
-            dst_row[d_off..d_off + 4].copy_from_slice(&src_row[sx_off..sx_off + 4]);
+        for (dst_px, &sx_off) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(x_offsets.iter()) {
+            dst_px.copy_from_slice(&src_row[sx_off..sx_off + 4]);
         }
+        prev_sy = Some(sy);
+        prev_dst_row_off = dst_row_off;
     }
 }
 
@@ -282,7 +294,18 @@ impl VideoStream {
             cmd.args(["-hwaccel", "auto"]);
         }
         cmd.args(["-stream_loop", "-1", "-i"]).arg(path).args([
-            "-an", "-sn", "-dn", "-vf", &vf, "-pix_fmt", "bgr0", "-f", "rawvideo", "pipe:1",
+            "-an",
+            "-sn",
+            "-dn",
+            "-sws_flags",
+            "fast_bilinear",
+            "-vf",
+            &vf,
+            "-pix_fmt",
+            "bgr0",
+            "-f",
+            "rawvideo",
+            "pipe:1",
         ]);
 
         let mut child = cmd

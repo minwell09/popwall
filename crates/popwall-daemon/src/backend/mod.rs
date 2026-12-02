@@ -2,6 +2,7 @@ pub mod wayland;
 pub mod x11;
 
 use anyhow::{bail, Result};
+use popwall_core::config::ScaleMode;
 use popwall_core::session::{detect_display_server, DisplayServer};
 
 #[derive(Debug, Clone)]
@@ -23,6 +24,28 @@ pub trait WallpaperBackend {
         width: u32,
         height: u32,
     ) -> Result<()>;
+    /// Whether this backend can scale arbitrary source frame dimensions on the GPU
+    /// (avoiding expensive CPU upscaling in the daemon).
+    fn supports_hardware_scaling(&self) -> bool {
+        false
+    }
+    /// Present a BGRX8888 frame of arbitrary `(width, height)`, scaling on the GPU
+    /// according to `scale_mode` and `bg_rgb` when supported.
+    fn present_frame_scaled(
+        &mut self,
+        output_idx: usize,
+        bgrx: &[u8],
+        width: u32,
+        height: u32,
+        _scale_mode: ScaleMode,
+        _bg_rgb: [u8; 3],
+    ) -> Result<()> {
+        self.present_frame(output_idx, bgrx, width, height)
+    }
+    /// Returns true if all outputs are currently occluded by fullscreen or maximized windows.
+    fn is_occluded(&mut self) -> bool {
+        false
+    }
     /// Process pending display server events without blocking.
     fn poll_events(&mut self) -> Result<()>;
 }

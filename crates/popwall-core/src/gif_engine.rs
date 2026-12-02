@@ -556,9 +556,14 @@ pub fn rgba_to_bgrx(rgba: &[u8], bg_rgb: [u8; 3]) -> Vec<u8> {
 
 /// Convert RGBA8 bytes into a reusable BGRX8888 buffer (alpha-blended against `bg_rgb`).
 pub fn rgba_to_bgrx_into(rgba: &[u8], bg_rgb: [u8; 3], out: &mut Vec<u8>) {
-    out.clear();
-    out.reserve(rgba.len());
-    for px in rgba.as_chunks::<4>().0 {
+    let pixel_bytes = rgba.len() & !3;
+    out.resize(pixel_bytes, 0);
+    for (px, dst) in rgba[..pixel_bytes]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<4>().0.iter_mut())
+    {
         let a = px[3] as u16;
         let (r, g, b) = if a == 255 {
             (px[0], px[1], px[2])
@@ -571,10 +576,10 @@ pub fn rgba_to_bgrx_into(rgba: &[u8], bg_rgb: [u8; 3], out: &mut Vec<u8>) {
             let b = ((px[2] as u16 * a + bg_rgb[2] as u16 * inv) / 255) as u8;
             (r, g, b)
         };
-        out.push(b);
-        out.push(g);
-        out.push(r);
-        out.push(0xFF);
+        dst[0] = b;
+        dst[1] = g;
+        dst[2] = r;
+        dst[3] = 0xFF;
     }
 }
 

@@ -88,6 +88,8 @@ pub struct Config {
     pub max_fps: u32,
     /// Automatically pause animation when running on battery power.
     pub pause_on_battery: bool,
+    /// Automatically pause animation when fullscreen/maximized windows cover all monitors.
+    pub pause_when_occluded: bool,
     /// Background fill color [R, G, B] used for Fit/Center modes.
     pub background_color: [u8; 3],
     /// Optional backend override: "auto", "wayland", "x11", or "headless".
@@ -102,6 +104,7 @@ impl Default for Config {
             speed: 1.0,
             max_fps: 30,
             pause_on_battery: true,
+            pause_when_occluded: true,
             background_color: [18, 20, 24],
             backend: "auto".to_string(),
         }
@@ -175,6 +178,7 @@ mod tests {
             speed: 1.5,
             max_fps: 24,
             pause_on_battery: false,
+            pause_when_occluded: true,
             background_color: [10, 20, 30],
             backend: "wayland".into(),
         };

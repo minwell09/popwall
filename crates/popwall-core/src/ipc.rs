@@ -37,6 +37,8 @@ pub struct DaemonStatus {
     pub running: bool,
     pub paused: bool,
     pub paused_on_battery: bool,
+    #[serde(default)]
+    pub paused_when_occluded: bool,
     pub backend: String,
     pub media_kind: String,
     pub current_wallpaper: Option<PathBuf>,

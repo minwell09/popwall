@@ -353,7 +353,7 @@ impl eframe::App for PopWallApp {
                     preview.next_tick = now + delay;
                 }
                 let wait = preview.next_tick.saturating_duration_since(Instant::now());
-                ctx.request_repaint_after(wait.min(Duration::from_millis(50)));
+                ctx.request_repaint_after(wait.min(Duration::from_millis(200)));
             }
         }
 
@@ -367,6 +367,9 @@ impl eframe::App for PopWallApp {
                     let (badge, color) = match &self.daemon_status {
                         Some(s) if s.paused || s.paused_on_battery => {
                             ("Daemon: Paused", POP_ORANGE)
+                        }
+                        Some(s) if s.paused_when_occluded => {
+                            ("Daemon: Paused (Hidden)", POP_ORANGE)
                         }
                         Some(_) => ("Daemon: Running", egui::Color32::from_rgb(90, 210, 120)),
                         None => ("Daemon: Stopped", egui::Color32::from_rgb(160, 160, 170)),
@@ -600,16 +603,28 @@ impl eframe::App for PopWallApp {
                     ui.end_row();
 
                     ui.label("Power Saving:");
-                    if ui
-                        .checkbox(
-                            &mut self.config.pause_on_battery,
-                            "Pause animation when on battery",
-                        )
-                        .changed()
-                    {
-                        let _ = self.config.save();
-                        let _ = send_command(&DaemonCommand::ReloadConfig);
-                    }
+                    ui.vertical(|ui| {
+                        if ui
+                            .checkbox(
+                                &mut self.config.pause_on_battery,
+                                "Pause animation when on battery",
+                            )
+                            .changed()
+                        {
+                            let _ = self.config.save();
+                            let _ = send_command(&DaemonCommand::ReloadConfig);
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.config.pause_when_occluded,
+                                "Pause when desktop is covered (maximized/fullscreen)",
+                            )
+                            .changed()
+                        {
+                            let _ = self.config.save();
+                            let _ = send_command(&DaemonCommand::ReloadConfig);
+                        }
+                    });
                     ui.end_row();
 
                     ui.label("Startup:");
