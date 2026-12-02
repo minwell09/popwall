@@ -11,7 +11,7 @@ use popwall_core::gif_engine::{
 use popwall_core::ipc::{default_socket_path, DaemonCommand, DaemonResponse, DaemonStatus};
 use popwall_core::library::{detect_media_kind, MediaKind};
 use popwall_core::session::is_on_battery;
-use popwall_core::video_engine::VideoStream;
+use popwall_core::video_engine::{compute_decode_dimensions, scale_bgrx_into, VideoStream};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -81,10 +81,12 @@ enum ActiveMedia {
     },
     Video {
         path: PathBuf,
-        /// One streaming `ffmpeg` pipeline per unique monitor resolution (1 frame in RAM at a time).
-        streams: Vec<VideoStream>,
-        /// Maps each connected monitor index to its `streams` index.
-        output_to_stream: Vec<usize>,
+        /// Single shared `ffmpeg` pipeline driving ALL monitors (max 1080p decode for minimal RAM).
+        stream: VideoStream,
+        /// Unique `(width, height)` targets for connected monitors.
+        unique_res: Vec<(u32, u32)>,
+        /// Maps each connected monitor index to its `unique_res` index.
+        output_to_res: Vec<usize>,
         frame_delay: Duration,
         cache_bytes: u64,
     },
@@ -206,38 +208,46 @@ fn load_video(path: &Path, backend: &dyn WallpaperBackend, cfg: &Config) -> Resu
         bail!("no display outputs available");
     }
 
-    let (unique_res, output_to_stream) = deduplicate_outputs(&outputs);
-    let mut streams = Vec::with_capacity(unique_res.len());
-    let mut cache_bytes: u64 = 0;
-    let mut frame_delay = Duration::from_millis(33);
+    let (unique_res, output_to_res) = deduplicate_outputs(&outputs);
+    let (decode_w, decode_h) = compute_decode_dimensions(&unique_res);
 
-    for &(w, h) in &unique_res {
-        let stream = VideoStream::spawn(
-            path,
-            w,
-            h,
-            cfg.scale_mode,
-            cfg.background_color,
-            cfg.speed,
-            cfg.max_fps,
-        )
-        .with_context(|| format!("failed to start video stream for {}", path.display()))?;
-        frame_delay = stream.frame_delay;
-        cache_bytes = cache_bytes.max((stream.width as u64) * (stream.height as u64) * 4);
-        streams.push(stream);
-    }
+    let stream = VideoStream::spawn(
+        path,
+        decode_w,
+        decode_h,
+        cfg.scale_mode,
+        cfg.background_color,
+        cfg.speed,
+        cfg.max_fps,
+    )
+    .with_context(|| format!("failed to start video stream for {}", path.display()))?;
+
+    let frame_delay = stream.frame_delay;
+    let decode_bytes = (stream.width as u64) * (stream.height as u64) * 4;
+    let present_bytes = unique_res
+        .iter()
+        .map(|&(w, h)| (w as u64) * (h as u64) * 4)
+        .max()
+        .unwrap_or(0);
+    let cache_bytes = if unique_res.len() == 1 && unique_res[0] == (stream.width, stream.height) {
+        decode_bytes
+    } else {
+        decode_bytes + present_bytes
+    };
 
     info!(
-        "Streaming video using {} ffmpeg pipeline(s) for {} output(s) (single-frame buffer: {:.2} MiB)",
-        streams.len(),
+        "Streaming video via 1 shared ffmpeg pipeline ({}x{}) for {} output(s) (buffer: {:.2} MiB)",
+        stream.width,
+        stream.height,
         outputs.len(),
         cache_bytes as f64 / (1024.0 * 1024.0)
     );
 
     Ok(ActiveMedia::Video {
         path: path.to_path_buf(),
-        streams,
-        output_to_stream,
+        stream,
+        unique_res,
+        output_to_res,
         frame_delay,
         cache_bytes,
     })
@@ -379,8 +389,9 @@ fn main() -> Result<()> {
     let mut next_frame_at = Instant::now();
     let mut last_battery_check = Instant::now() - Duration::from_secs(10);
     let mut on_battery = false;
-    // Single reusable scratch buffer for zero-alloc LZ4 decompression, GIF scaling, or Video frame reads.
+    // Reusable scratch buffers for zero-alloc LZ4 decompression, GIF scaling, or Video frame reads.
     let mut scratch_buf: Vec<u8> = Vec::new();
+    let mut video_decode_buf: Vec<u8> = Vec::new();
 
     while running.load(Ordering::Relaxed) {
         // 1. Handle IPC commands
@@ -403,10 +414,12 @@ fn main() -> Result<()> {
                     }
                     cfg.sanitize();
 
-                    // Drop previous active media & release scratch buffer before loading new media
+                    // Drop previous active media & release scratch buffers before loading new media
                     active = None;
                     scratch_buf.clear();
                     scratch_buf.shrink_to_fit();
+                    video_decode_buf.clear();
+                    video_decode_buf.shrink_to_fit();
 
                     match load_media(&path, backend.as_ref(), &cfg) {
                         Ok(loaded) => {
@@ -451,6 +464,8 @@ fn main() -> Result<()> {
                             active = None;
                             scratch_buf.clear();
                             scratch_buf.shrink_to_fit();
+                            video_decode_buf.clear();
+                            video_decode_buf.shrink_to_fit();
                             if let Ok(loaded) = load_media(&path, backend.as_ref(), &cfg) {
                                 active = Some(loaded);
                                 frame_idx = 0;
@@ -575,23 +590,37 @@ fn main() -> Result<()> {
                     }
                 },
                 Some(ActiveMedia::Video {
-                    streams,
-                    output_to_stream,
+                    stream,
+                    unique_res,
+                    output_to_res,
                     frame_delay,
                     ..
                 }) => {
                     let mut had_error = false;
-                    for (stream_idx, stream) in streams.iter_mut().enumerate() {
-                        match stream.read_next_frame(&mut scratch_buf) {
-                            Ok(()) => {
-                                for (out_idx, &mapped) in output_to_stream.iter().enumerate() {
-                                    if mapped == stream_idx {
-                                        if let Err(err) = backend.present_frame(
-                                            out_idx,
-                                            &scratch_buf,
-                                            stream.width,
-                                            stream.height,
-                                        ) {
+                    match stream.read_next_frame(&mut video_decode_buf) {
+                        Ok(()) => {
+                            for (res_idx, &(w, h)) in unique_res.iter().enumerate() {
+                                let frame_slice: &[u8] = if w == stream.width && h == stream.height
+                                {
+                                    &video_decode_buf
+                                } else {
+                                    scale_bgrx_into(
+                                        &video_decode_buf,
+                                        stream.width,
+                                        stream.height,
+                                        w,
+                                        h,
+                                        cfg.scale_mode,
+                                        cfg.background_color,
+                                        &mut scratch_buf,
+                                    );
+                                    &scratch_buf
+                                };
+                                for (out_idx, &mapped_res) in output_to_res.iter().enumerate() {
+                                    if mapped_res == res_idx {
+                                        if let Err(err) =
+                                            backend.present_frame(out_idx, frame_slice, w, h)
+                                        {
                                             warn!(
                                                 "Failed to present video frame on output {out_idx}: {err:#}"
                                             );
@@ -599,14 +628,12 @@ fn main() -> Result<()> {
                                     }
                                 }
                             }
-                            Err(err) => {
-                                had_error = true;
-                                warn!(
-                                    "Video stream read error on stream {stream_idx} ({err}); restarting pipeline..."
-                                );
-                                if let Err(re_err) = stream.restart(false) {
-                                    warn!("Failed to restart video stream {stream_idx}: {re_err}");
-                                }
+                        }
+                        Err(err) => {
+                            had_error = true;
+                            warn!("Video stream read error ({err}); restarting pipeline...");
+                            if let Err(re_err) = stream.restart(false) {
+                                warn!("Failed to restart video stream: {re_err}");
                             }
                         }
                     }

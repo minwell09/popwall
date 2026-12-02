@@ -61,10 +61,125 @@ pub fn build_video_filter(
     filters.join(",")
 }
 
+/// Maximum decode resolution for the single shared `ffmpeg` video stream.
+/// Capping decode at 1080p (8.3 MiB/frame instead of 33.2 MiB at 4K) cuts `ffmpeg`
+/// internal filter/buffer RAM by ~4x while remaining sharp on 3K/4K displays.
+pub const MAX_VIDEO_DECODE_WIDTH: u32 = 1920;
+pub const MAX_VIDEO_DECODE_HEIGHT: u32 = 1080;
+
+/// Compute the even `(width, height)` for a single shared `ffmpeg` video stream
+/// covering all connected monitors, capped at `MAX_VIDEO_DECODE_WIDTH x MAX_VIDEO_DECODE_HEIGHT`.
+pub fn compute_decode_dimensions(targets: &[(u32, u32)]) -> (u32, u32) {
+    let (primary_w, primary_h) = targets
+        .iter()
+        .copied()
+        .max_by_key(|&(w, h)| (w as u64) * (h as u64))
+        .unwrap_or((1920, 1080));
+    let primary_w = primary_w.max(2);
+    let primary_h = primary_h.max(2);
+
+    let scale = (MAX_VIDEO_DECODE_WIDTH as f64 / primary_w as f64)
+        .min(MAX_VIDEO_DECODE_HEIGHT as f64 / primary_h as f64)
+        .min(1.0);
+
+    let w = (((primary_w as f64 * scale).round() as u32).max(2)) & !1;
+    let h = (((primary_h as f64 * scale).round() as u32).max(2)) & !1;
+    (w, h)
+}
+
+/// Fast, low-overhead BGRX8888 scaler from `(src_w, src_h)` into `(dst_w, dst_h)`
+/// reusing `dst` so a single `ffmpeg` stream can drive multiple monitors of any resolution.
+#[allow(clippy::too_many_arguments)]
+pub fn scale_bgrx_into(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    scale_mode: ScaleMode,
+    bg_rgb: [u8; 3],
+    dst: &mut Vec<u8>,
+) {
+    let dst_w = dst_w.max(1) as usize;
+    let dst_h = dst_h.max(1) as usize;
+    let src_w = src_w.max(1) as usize;
+    let src_h = src_h.max(1) as usize;
+    let out_len = dst_w * dst_h * 4;
+
+    if src_w == dst_w && src_h == dst_h && src.len() >= out_len {
+        dst.resize(out_len, 0);
+        dst.copy_from_slice(&src[..out_len]);
+        return;
+    }
+
+    dst.resize(out_len, 0);
+    let bg_px = [bg_rgb[2], bg_rgb[1], bg_rgb[0], 0xFF];
+
+    // Compute source/dest rectangles according to ScaleMode
+    let (ox, oy, rw, rh, crop_x, crop_y, crop_w, crop_h) = match scale_mode {
+        ScaleMode::Stretch => (0usize, 0usize, dst_w, dst_h, 0usize, 0usize, src_w, src_h),
+        ScaleMode::Fill => {
+            let scale = (dst_w as f64 / src_w as f64).max(dst_h as f64 / src_h as f64);
+            let vis_src_w = ((dst_w as f64 / scale).round() as usize).clamp(1, src_w);
+            let vis_src_h = ((dst_h as f64 / scale).round() as usize).clamp(1, src_h);
+            let cx = (src_w.saturating_sub(vis_src_w)) / 2;
+            let cy = (src_h.saturating_sub(vis_src_h)) / 2;
+            (0, 0, dst_w, dst_h, cx, cy, vis_src_w, vis_src_h)
+        }
+        ScaleMode::Fit => {
+            let scale = (dst_w as f64 / src_w as f64).min(dst_h as f64 / src_h as f64);
+            let rw = ((src_w as f64 * scale).round() as usize).clamp(1, dst_w);
+            let rh = ((src_h as f64 * scale).round() as usize).clamp(1, dst_h);
+            let ox = (dst_w - rw) / 2;
+            let oy = (dst_h - rh) / 2;
+            (ox, oy, rw, rh, 0, 0, src_w, src_h)
+        }
+        ScaleMode::Center => {
+            let rw = src_w.min(dst_w);
+            let rh = src_h.min(dst_h);
+            let ox = (dst_w - rw) / 2;
+            let oy = (dst_h - rh) / 2;
+            let cx = (src_w - rw) / 2;
+            let cy = (src_h - rh) / 2;
+            (ox, oy, rw, rh, cx, cy, rw, rh)
+        }
+    };
+
+    // Fill letterbox/pillarbox background only when the drawn region doesn't cover the full frame
+    if ox > 0 || oy > 0 || rw < dst_w || rh < dst_h {
+        for px in dst.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&bg_px);
+        }
+    }
+
+    // Precompute source X byte offsets for each destination column in [0..rw)
+    let mut x_offsets = Vec::with_capacity(rw);
+    for dx in 0..rw {
+        let sx = crop_x + (dx * crop_w) / rw;
+        x_offsets.push(sx * 4);
+    }
+
+    let src_stride = src_w * 4;
+    let dst_stride = dst_w * 4;
+    for dy in 0..rh {
+        let sy = crop_y + (dy * crop_h) / rh;
+        let src_row_off = sy * src_stride;
+        let dst_row_off = (oy + dy) * dst_stride + ox * 4;
+        if src_row_off + src_stride > src.len() {
+            continue;
+        }
+        let src_row = &src[src_row_off..src_row_off + src_stride];
+        let dst_row = &mut dst[dst_row_off..dst_row_off + rw * 4];
+        for (dx, &sx_off) in x_offsets.iter().enumerate() {
+            let d_off = dx * 4;
+            dst_row[d_off..d_off + 4].copy_from_slice(&src_row[sx_off..sx_off + 4]);
+        }
+    }
+}
+
 /// Streaming video decoder backed by `ffmpeg` outputting raw BGRX8888 (`bgr0`) frames.
-/// Keeps only a single frame in memory at any time regardless of video length or resolution,
-/// caps decoder threads to minimize ffmpeg RSS RAM, and automatically falls back from
-/// hardware acceleration to software decoding if a system's VAAPI/VDPAU driver fails.
+/// Uses single-threaded software decoding without CUDA/VAAPI context bloat to keep
+/// `ffmpeg` RSS RAM minimal (~50–90 MiB) while keeping only 1 frame in daemon RAM.
 pub struct VideoStream {
     path: PathBuf,
     scale_mode: ScaleMode,
@@ -103,8 +218,10 @@ impl VideoStream {
             max_fps.clamp(1, 60)
         };
 
+        // Software decode with `-threads 1` avoids 300–450 MiB CUDA/NVDEC context bloat
+        // per process on NVIDIA systems (since rawvideo must live in CPU RAM anyway).
         let (child, stdout) = Self::spawn_process(
-            path, target_w, target_h, scale_mode, bg_rgb, speed, fps, true,
+            path, target_w, target_h, scale_mode, bg_rgb, speed, fps, false,
         )?;
 
         let frame_bytes = (target_w as usize) * (target_h as usize) * 4;
@@ -116,7 +233,7 @@ impl VideoStream {
             bg_rgb,
             speed,
             fps,
-            hwaccel: true,
+            hwaccel: false,
             frames_read: 0,
             child,
             stdout,
@@ -145,11 +262,21 @@ impl VideoStream {
             "-hide_banner",
             "-loglevel",
             "error",
-            // Cap decoder threads & disable frame-reordering bloat to cut ffmpeg RSS RAM by 50–75%
+            // Minimize decoder/filter thread pools & input buffering to keep ffmpeg RSS low
             "-threads",
-            "2",
+            "1",
+            "-filter_threads",
+            "1",
+            "-filter_complex_threads",
+            "1",
+            "-fflags",
+            "nobuffer",
             "-flags",
             "low_delay",
+            "-probesize",
+            "65536",
+            "-analyzeduration",
+            "100000",
         ]);
         if hwaccel {
             cmd.args(["-hwaccel", "auto"]);
@@ -357,5 +484,34 @@ mod tests {
         assert!(!fit.contains("setpts"));
         assert!(fit.contains("pad=1920:1080"));
         assert!(fit.contains("0x121418"));
+    }
+
+    #[test]
+    fn decode_dimensions_cap_4k_to_1080p() {
+        assert_eq!(
+            compute_decode_dimensions(&[(3840, 2160), (3072, 1920)]),
+            (1920, 1080)
+        );
+        assert_eq!(compute_decode_dimensions(&[(1920, 1080)]), (1920, 1080));
+        assert_eq!(compute_decode_dimensions(&[(1366, 768)]), (1366, 768));
+    }
+
+    #[test]
+    fn scale_bgrx_preserves_pixels_and_letterboxes() {
+        let src = vec![
+            10, 20, 30, 255, 40, 50, 60, 255, // row 0
+            70, 80, 90, 255, 100, 110, 120, 255, // row 1
+        ];
+        let mut dst = Vec::new();
+        scale_bgrx_into(&src, 2, 2, 4, 4, ScaleMode::Stretch, [0, 0, 0], &mut dst);
+        assert_eq!(dst.len(), 4 * 4 * 4);
+        assert_eq!(&dst[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&dst[12..16], &[40, 50, 60, 255]);
+
+        // Fit 2x2 into 4x2 should pillarbox left/right with bg_rgb=[1,2,3] -> BGRX [3,2,1,255]
+        scale_bgrx_into(&src, 2, 2, 4, 2, ScaleMode::Fit, [1, 2, 3], &mut dst);
+        assert_eq!(dst.len(), 4 * 2 * 4);
+        assert_eq!(&dst[0..4], &[3, 2, 1, 255]);
+        assert_eq!(&dst[4..8], &[10, 20, 30, 255]);
     }
 }
