@@ -504,36 +504,41 @@ impl eframe::App for PopWallApp {
 
         // Main panel: Live Preview + Playback Settings + Daemon Controls
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.heading("Live Preview");
-            ui.add_space(4.0);
-
-            // Preview box
-            let avail_w = ui.available_width().max(200.0);
-            let preview_h = (ui.available_height() * 0.52).clamp(180.0, 420.0);
-            egui::Frame::dark_canvas(ui.style())
-                .rounding(8.0)
+            let panel_h = ui.available_height();
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.set_min_size(egui::vec2(avail_w, preview_h));
-                    ui.centered_and_justified(|ui| {
-                        if let Some(preview) = &self.preview {
-                            let aspect =
-                                preview.source_width as f32 / preview.source_height.max(1) as f32;
-                            let mut draw_w = avail_w - 16.0;
-                            let mut draw_h = draw_w / aspect;
-                            if draw_h > preview_h - 16.0 {
-                                draw_h = preview_h - 16.0;
-                                draw_w = draw_h * aspect;
-                            }
-                            ui.image(egui::load::SizedTexture::new(
-                                preview.texture.id(),
-                                egui::vec2(draw_w, draw_h),
-                            ));
-                        } else {
-                            ui.label("Drop a .gif or video (.mp4, .webm, .mkv, .mov) here or choose one from the library");
-                        }
-                    });
-                });
+                    ui.add_space(6.0);
+                    ui.heading("Live Preview");
+                    ui.add_space(4.0);
+
+                    // Preview box: strictly bounded so settings & Apply button are always visible
+                    let avail_w = (ui.available_width() - 12.0).max(200.0);
+                    let preview_h = (panel_h - 270.0).clamp(150.0, 360.0);
+                    egui::Frame::dark_canvas(ui.style())
+                        .rounding(8.0)
+                        .show(ui, |ui| {
+                            ui.allocate_ui(egui::vec2(avail_w, preview_h), |ui| {
+                                ui.centered_and_justified(|ui| {
+                                    if let Some(preview) = &self.preview {
+                                        let aspect = preview.source_width as f32
+                                            / preview.source_height.max(1) as f32;
+                                        let mut draw_w = avail_w - 16.0;
+                                        let mut draw_h = draw_w / aspect;
+                                        if draw_h > preview_h - 16.0 {
+                                            draw_h = preview_h - 16.0;
+                                            draw_w = draw_h * aspect;
+                                        }
+                                        ui.image(egui::load::SizedTexture::new(
+                                            preview.texture.id(),
+                                            egui::vec2(draw_w, draw_h),
+                                        ));
+                                    } else {
+                                        ui.label("Drop a .gif or video (.mp4, .webm, .mkv, .mov) here or choose one from the library");
+                                    }
+                                });
+                            });
+                        });
 
             if let Some(preview) = &self.preview {
                 ui.add_space(4.0);
@@ -681,6 +686,7 @@ impl eframe::App for PopWallApp {
                         Err(e) => self.set_notice(format!("{e}"), true),
                     }
                 }
+            });
             });
         });
     }
