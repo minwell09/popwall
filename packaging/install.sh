@@ -8,6 +8,24 @@ BIN_DIR="${HOME}/.local/bin"
 APP_DIR="${HOME}/.local/share/applications"
 SYSTEMD_DIR="${HOME}/.config/systemd/user"
 
+# Load Rust/Cargo into PATH if installed via rustup
+if ! command -v cargo >/dev/null 2>&1; then
+    if [ -f "${HOME}/.cargo/env" ]; then
+        # shellcheck source=/dev/null
+        source "${HOME}/.cargo/env"
+    elif [ -d "${HOME}/.cargo/bin" ]; then
+        export PATH="${HOME}/.cargo/bin:${PATH}"
+    fi
+fi
+
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "Error: 'cargo' (Rust toolchain) is not installed or not in PATH." >&2
+    echo "Install Rust first with:" >&2
+    echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y" >&2
+    echo "  source \"\$HOME/.cargo/env\"" >&2
+    exit 1
+fi
+
 echo "==> Building PopWall in release mode..."
 cd "${REPO_ROOT}"
 cargo build --release --workspace
