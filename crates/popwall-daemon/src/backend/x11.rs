@@ -3,6 +3,7 @@ use anyhow::{anyhow, Context, Result};
 use tracing::{info, warn};
 use x11rb::connection::Connection;
 use x11rb::protocol::randr;
+use x11rb::protocol::shape;
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -185,6 +186,30 @@ impl X11Backend {
             AtomEnum::STRING,
             b"PopWall Live Wallpaper",
         )?;
+
+        // Never accept keyboard focus (ICCCM WM_HINTS: InputHint = 1, input = 0)
+        conn.change_property32(
+            PropMode::REPLACE,
+            window,
+            AtomEnum::WM_HINTS,
+            AtomEnum::WM_HINTS,
+            &[1, 0, 0, 0, 0, 0, 0, 0, 0],
+        )?;
+
+        // Set an empty XShape INPUT region so all mouse clicks (left/right/drag) pass
+        // straight through to GNOME Shell / Desktop Icons underneath.
+        if let Err(err) = shape::rectangles(
+            &conn,
+            shape::SO::SET,
+            shape::SK::INPUT,
+            ClipOrdering::UNSORTED,
+            window,
+            0,
+            0,
+            &[],
+        ) {
+            warn!("XShape input pass-through unavailable: {err}");
+        }
 
         let gc = conn.generate_id()?;
         conn.create_gc(gc, window, &CreateGCAux::new())?;
