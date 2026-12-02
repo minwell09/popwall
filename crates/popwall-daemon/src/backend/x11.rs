@@ -1,17 +1,109 @@
 use super::{OutputInfo, WallpaperBackend};
 use anyhow::{anyhow, Context, Result};
+use tracing::{info, warn};
 use x11rb::connection::Connection;
+use x11rb::protocol::randr;
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
+
+#[derive(Debug, Clone)]
+struct X11Monitor {
+    name: String,
+    x: i16,
+    y: i16,
+    width: u32,
+    height: u32,
+}
 
 pub struct X11Backend {
     conn: RustConnection,
     window: Window,
     gc: Gcontext,
     depth: u8,
-    width: u32,
-    height: u32,
+    monitors: Vec<X11Monitor>,
+}
+
+fn detect_x11_monitors(
+    conn: &RustConnection,
+    root: Window,
+    fallback_w: u32,
+    fallback_h: u32,
+) -> Vec<X11Monitor> {
+    // Prefer RandR 1.5+ GetMonitors (handles logical monitors & HiDPI cleanly)
+    if let Ok(cookie) = randr::get_monitors(conn, root, true) {
+        if let Ok(reply) = cookie.reply() {
+            let mut monitors = Vec::new();
+            for (idx, mon) in reply.monitors.into_iter().enumerate() {
+                if mon.width == 0 || mon.height == 0 {
+                    continue;
+                }
+                let name = conn
+                    .get_atom_name(mon.name)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .and_then(|r| String::from_utf8(r.name).ok())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("X11-MONITOR-{idx}"));
+                monitors.push(X11Monitor {
+                    name,
+                    x: mon.x,
+                    y: mon.y,
+                    width: mon.width as u32,
+                    height: mon.height as u32,
+                });
+            }
+            if !monitors.is_empty() {
+                info!(
+                    "Detected {} X11 RandR monitor(s): {:?}",
+                    monitors.len(),
+                    monitors
+                        .iter()
+                        .map(|m| format!("{} ({}x{}+{}+{})", m.name, m.width, m.height, m.x, m.y))
+                        .collect::<Vec<_>>()
+                );
+                return monitors;
+            }
+        }
+    }
+
+    // Fallback: RandR 1.3 CRTC enumeration
+    if let Ok(cookie) = randr::get_screen_resources_current(conn, root) {
+        if let Ok(res) = cookie.reply() {
+            let mut monitors = Vec::new();
+            for (idx, crtc) in res.crtcs.into_iter().enumerate() {
+                if let Ok(c) = randr::get_crtc_info(conn, crtc, res.config_timestamp) {
+                    if let Ok(info) = c.reply() {
+                        if info.width > 0 && info.height > 0 && !info.outputs.is_empty() {
+                            monitors.push(X11Monitor {
+                                name: format!("X11-CRTC-{idx}"),
+                                x: info.x,
+                                y: info.y,
+                                width: info.width as u32,
+                                height: info.height as u32,
+                            });
+                        }
+                    }
+                }
+            }
+            if !monitors.is_empty() {
+                info!("Detected {} X11 CRTC monitor(s)", monitors.len());
+                return monitors;
+            }
+        }
+    }
+
+    warn!(
+        "RandR monitor detection unavailable; falling back to single virtual screen {}x{}",
+        fallback_w, fallback_h
+    );
+    vec![X11Monitor {
+        name: "X11-SCREEN-0".to_string(),
+        x: 0,
+        y: 0,
+        width: fallback_w,
+        height: fallback_h,
+    }]
 }
 
 impl X11Backend {
@@ -23,6 +115,7 @@ impl X11Backend {
         let width = screen.width_in_pixels as u32;
         let height = screen.height_in_pixels as u32;
         let depth = screen.root_depth;
+        let monitors = detect_x11_monitors(&conn, root, width, height);
 
         let window = conn.generate_id()?;
         let win_aux = CreateWindowAux::new()
@@ -108,8 +201,7 @@ impl X11Backend {
             window,
             gc,
             depth,
-            width,
-            height,
+            monitors,
         })
     }
 }
@@ -120,11 +212,14 @@ impl WallpaperBackend for X11Backend {
     }
 
     fn outputs(&self) -> Vec<OutputInfo> {
-        vec![OutputInfo {
-            name: "X11-SCREEN-0".to_string(),
-            width: self.width,
-            height: self.height,
-        }]
+        self.monitors
+            .iter()
+            .map(|m| OutputInfo {
+                name: m.name.clone(),
+                width: m.width,
+                height: m.height,
+            })
+            .collect()
     }
 
     fn present_frame(
@@ -134,9 +229,9 @@ impl WallpaperBackend for X11Backend {
         width: u32,
         height: u32,
     ) -> Result<()> {
-        if output_idx != 0 {
+        let Some(mon) = self.monitors.get(output_idx) else {
             return Ok(());
-        }
+        };
         let expected = (width as usize) * (height as usize) * 4;
         if bgrx.len() < expected {
             return Err(anyhow!(
@@ -145,7 +240,7 @@ impl WallpaperBackend for X11Backend {
             ));
         }
 
-        // Upload in horizontal strips to stay safely below X11 maximum request size.
+        // Upload in horizontal strips at this monitor's (x, y) offset on the virtual desktop.
         let row_bytes = (width as usize) * 4;
         let max_rows_per_chunk = (256 * 1024 / row_bytes.max(1)).clamp(1, 64);
 
@@ -160,8 +255,8 @@ impl WallpaperBackend for X11Backend {
                 self.gc,
                 width as u16,
                 chunk_rows as u16,
-                0,
-                y as i16,
+                mon.x,
+                mon.y.saturating_add(y as i16),
                 0,
                 self.depth,
                 &bgrx[start..end],
@@ -173,14 +268,7 @@ impl WallpaperBackend for X11Backend {
     }
 
     fn poll_events(&mut self) -> Result<()> {
-        while let Some(event) = self.conn.poll_for_event()? {
-            if let x11rb::protocol::Event::ConfigureNotify(ev) = event {
-                if ev.width > 0 && ev.height > 0 {
-                    self.width = ev.width as u32;
-                    self.height = ev.height as u32;
-                }
-            }
-        }
+        while self.conn.poll_for_event()?.is_some() {}
         Ok(())
     }
 }
